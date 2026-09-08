@@ -33,9 +33,16 @@ curl -X POST http://<host>:8000/v1/audio/transcriptions \
   -F "file=@/data/audio/2026-0801-001.mp3" \
   -F "model=qwen3-asr" \
   -F "language=zh" \
-  -F "prompt=本段为交警执法录音，涉及专有名词：交警支队、身份证、驾驶证、行驶证、酒精测试" \
+  -F "prompt=交警执法现场录音
+交警支队
+身份证
+驾驶证
+行驶证
+酒精测试" \
   -F "timestamp_granularities[]=segment"
 ```
+
+换行可直接写在 `-F` 参数值里（shell 引号内）。用脚本传更省事，见 §2.2 与 §5.3。
 
 ### 2.2 Python（单条）
 
@@ -44,11 +51,19 @@ import requests
 
 URL = "http://<host>:8000/v1/audio/transcriptions"
 
+# 与前端热词框一致：每行一个
+HOTWORDS = """交警执法现场录音
+交警支队
+身份证
+驾驶证
+行驶证
+酒精测试"""
+
 with open("/data/audio/001.mp3", "rb") as f:
     r = requests.post(URL, files={"file": f}, data={
         "model": "qwen3-asr",
         "language": "zh",
-        "prompt": "本段为交警执法录音，涉及专有名词：交警支队、身份证、驾驶证",
+        "prompt": HOTWORDS,
         "timestamp_granularities[]": "segment",   # 键名必须带方括号
     }, timeout=1800)
 r.raise_for_status()
@@ -83,17 +98,36 @@ for seg in result["segments"]:
 
 ## 4. 热词怎么写
 
-### 4.1 格式建议
+### 4.1 格式：每行一个（与前端一致）
 
-热词最终进 system message，因此**自然语言 > 纯词表**：
+热词是**原样**进 system message 的，服务端不做任何解析或拆分。因此换行、逗号、
+自然语言三种写法**机制上完全等价**，都由模型自行理解。
+
+按前端热词框的习惯，用**每行一个**即可：
 
 ```
-推荐：本段为交警执法录音，涉及专有名词：交警支队、身份证、驾驶证、行驶证；当事人：张三
-次之：交警支队 身份证 驾驶证 行驶证 张三
+Qwen3-ASR
+device_map
+FP16 inference
+通义听悟
 ```
 
-纯逗号/空格分隔的词表也能生效，但自然语言给了模型"这是什么场景"的额外信号，
-对同音字消歧更有帮助。
+要点：
+
+- **一行一个词或短语**，短语可含空格（如 `FP16 inference`）；
+- 需要场景信息时，首行写一句描述，后面接词表：
+  ```
+  交警执法现场录音
+  交警支队
+  身份证
+  驾驶证
+  行驶证
+  ```
+- **不要写成指令句**（如"请识别出以下词汇："）——那会让模型把热词当成要输出的内容，
+  诱发幻觉插入（见 §8 #5）。陈述式或纯词表都安全。
+
+> 批量转写时，直接把前端热词框里的文本原样传给 `prompt` 即可，包括其中的换行符。
+> multipart 表单字段可以安全承载换行，无需转成逗号分隔。
 
 ### 4.2 数量与长度
 
@@ -181,11 +215,15 @@ WORKERS = 2                 # ≈ 服务端 --max-concurrent-tasks
 TIMEOUT = 3600              # 长音频很慢：3600s 音频实测约 15~20 分钟
 MAX_RETRY = 2
 
-# 热词：一次构造，全批次复用
-HOTWORDS = (
-    "本段为交警执法录音，涉及专有名词：交警支队、身份证、驾驶证、行驶证、"
-    "酒精测试、违法行为；当事人姓名：张三"
-)
+# 热词：一次构造，全批次复用（每行一个，与前端热词框保持一致）
+HOTWORDS = """交警执法现场录音
+交警支队
+身份证
+驾驶证
+行驶证
+酒精测试
+违法行为
+张三"""
 
 _local = threading.local()
 

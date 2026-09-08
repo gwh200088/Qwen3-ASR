@@ -741,7 +741,7 @@ docker logs qwen3-asr 2>&1 | grep -E "粗粒度兜底|未被 item 覆盖"
 | `file` | file | 二选一 | 音频文件（multipart 文件部分） |
 | `audio_url` | string | 二选一 | 音频 HTTPS URL（大文件推荐；服务端流式下载，受 SSRF 校验：仅 https、拒绝内网/环回/链路本地地址） |
 | `language` | string | 否 | 语言码（`zh`/`en`）或语言名（`Chinese`）；缺省自动检测 |
-| `prompt` | string | 否 | 上下文提示（映射到 ASR context，如专有名词、领域词汇） |
+| `prompt` | string | 否 | 上下文提示（映射到 ASR context，如专有名词、领域词汇）；**热词配置与批量转写见 `docs/hotword-api-guide.md`** |
 | `timestamp_granularities[]` | string[] | 否 | 含 `segment` 时启用**扩展管线**（segment 时间戳 + 说话人识别）；`word` 粒度 v1 不支持（返回 400） |
 | `response_format` | string | 否 | `json`（默认）/ `text` / `verbose_json`；**segment 模式固定 json**，配 text/verbose_json 返回 400 |
 | `min_speakers` | int | 否 | 说话人数下限（透传 pyannote，仅 segment 模式有效）；**未传时回退服务级默认 `--diarization-min-speakers`**（§6.3） |

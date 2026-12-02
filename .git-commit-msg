@@ -1,0 +1,5 @@
+feat: add optional API key auth and upload size limit
+
+- enforce --max-audio-bytes for multipart uploads (413 on exceed)
+- add optional Bearer token auth via ASR_API_KEY
+- document auth, upload limits, nginx body size and troubleshooting

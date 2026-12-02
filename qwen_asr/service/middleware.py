@@ -35,9 +35,11 @@ ASGI middleware：接管 `POST /v1/audio/transcriptions`（纯 ASGI，零框架�
 
 import asyncio
 import contextlib
+import hmac
 import ipaddress
 import json
 import logging
+import os
 import socket
 import threading
 import time
@@ -722,6 +724,32 @@ class TranscriptionsMiddleware:
         preset = error_response(status, message, err_type)
         await _send_json(send, preset["status"], preset["body"])
 
+    @staticmethod
+    def _authorized(scope) -> bool:
+        expected = os.environ.get("ASR_API_KEY", "").strip()
+        if not expected:
+            return True
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1")
+            for key, value in scope.get("headers", [])
+        }
+        authorization = headers.get("authorization", "")
+        return hmac.compare_digest(authorization, f"Bearer {expected}")
+
+    @staticmethod
+    async def _read_upload_limited(file, max_bytes: int) -> bytes:
+        parts: List[bytes] = []
+        total = 0
+        while True:
+            chunk = await file.read(_DOWNLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"上传音频超过大小上限 {max_bytes} 字节")
+            parts.append(chunk)
+        return b"".join(parts)
+
     def _resolve_engine_client(self, scope) -> Optional[Any]:
         """解析 vLLM engine client（三层防御的后两层在此落地）。
 
@@ -739,6 +767,9 @@ class TranscriptionsMiddleware:
 
     async def _process_form(self, scope, send, form, start: float, cancel_event: threading.Event) -> None:
         ext = self.ext
+        if not self._authorized(scope):
+            await self._send_error(send, 401, "缺少或错误的 API Key", "invalid_api_key")
+            return
         file = form.get("file")
         audio_url = form.get("audio_url")
 
@@ -787,7 +818,11 @@ class TranscriptionsMiddleware:
 
         # ---- 音频获取 --------------------------------------------------------
         if file is not None:
-            data = await file.read()
+            try:
+                data = await self._read_upload_limited(file, ext.max_audio_bytes)
+            except ValueError as exc:
+                await self._send_error(send, 413, str(exc), "invalid_request_error")
+                return
         else:
             try:
                 safe_url = check_audio_url(str(audio_url))

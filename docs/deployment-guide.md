@@ -351,6 +351,7 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 | `-e TRANSFORMERS_OFFLINE=1` | 必须 | transformers 侧离线 |
 | `-e VLLM_NO_USAGE_STATS=1` | 必须 | 禁用 vLLM 遥测上报 |
 | `-e DO_NOT_TRACK=1` | 必须 | 禁用其他工具链统计 |
+| `-e ASR_API_KEY=...` | 可选 | 开启接口鉴权。设置后 `/v1/audio/transcriptions` 必须携带 `Authorization: Bearer <key>`；不设置则保持匿名调用（默认） |
 
 > `--gpus` 引号写法：Linux bash 与 Windows PowerShell 均为 `--gpus '"device=0"'`（外双内单）。
 
@@ -374,7 +375,7 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 | `--max-concurrent-tasks` | `2` | segment 任务最大并发数（超过即进等待队列） |
 | `--gpu-reserve-mb` | `1024` | 每设备显存安全余量（MB），准入控制用 |
 | `--max-audio-seconds` | `3600.0` | 单条音频时长上限（秒），超限返回 400 |
-| `--max-audio-bytes` | `524288000` | 音频体积上限（字节，默认 500MB） |
+| `--max-audio-bytes` | `524288000` | 音频体积上限（字节，默认 500MB）。**multipart 上传与 `audio_url` 下载共用此上限**；上传超限返回 413，URL 下载超限返回 400 |
 | `--segment-gap-threshold` | `2.0` | 相邻词之间**无句末标点**时触发切分的静音间隙阈值（秒，含边界值）；句末标点处恒切分；**仅 hybrid 切分模式生效**（punctuation 模式下为无操作参数，切分规则详见 §8.3.3） |
 | `--punctuation-split` | `on` | 句末标点硬切分开关（`on`/`off`）：`on` 时句末标点处恒切分（切分维度模式由 `--segment-split-mode` 选择）；`off` 为纯间隙切分（segment-split-mode 被忽略，段文本标点恢复现状语义）。pre-punct 旧行为回退组合 = `off` + `--segment-gap-threshold 0.8`（见 §8.3.3） |
 | `--segment-split-mode` | `punctuation` | segment 切分维度模式（仅 `--punctuation-split on` 时生效）：`punctuation`（默认，只按**句末标点 + 段长兜底**切分，静音间隙与句中说话人变化不切——修复"一句话被拆成两段"）/ `hybrid`（标点 + 间隙 + 说话人变化三维混合，上一代 punct 行为；`--segment-gap-threshold` 与 `--speaker-merge-gap` 仅此模式生效） |
@@ -576,6 +577,65 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 
 此时不加载扩展模型、不注入 gpu_memory_utilization、不安装钩子，行为与纯 vLLM 一致（vLLM 可用满默认 0.90 显存），仅提供标准转写。
 
+### 6.8 接口鉴权与上传限制
+
+#### 6.8.1 API Key（可选）
+
+默认**不启用鉴权**。如需限制同网络内的其他容器或未授权客户端调用，设置环境变量：
+
+```bash
+-e ASR_API_KEY='请替换为至少32位随机字符串'
+```
+
+设置后，所有 `POST /v1/audio/transcriptions` 请求必须携带：
+
+```http
+Authorization: Bearer <ASR_API_KEY>
+```
+
+示例：
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/audio/transcriptions \
+  -H "Authorization: Bearer $ASR_API_KEY" \
+  -F "file=@test.wav" \
+  -F "model=qwen3-asr" \
+  -F "response_format=json" \
+  -F "timestamp_granularities[]=segment"
+```
+
+行为：
+
+| `ASR_API_KEY` | 请求头 | 结果 |
+|---|---|---|
+| 未设置或为空 | 任意 | 匿名放行，行为与旧版本一致 |
+| 已设置 | 缺失 / 错误 | `401`，`invalid_api_key` |
+| 已设置 | 正确 | 正常转写 |
+
+说明：
+
+- 仅保护转写端点；`/v1/models`、`/health`、`/health/detail` 不需要鉴权。
+- 使用 `hmac.compare_digest` 恒定时间比较，避免时序侧信道。
+- 建议使用 32 位以上随机值，并通过 Docker secret / 环境变量注入，不要写进镜像。
+- 未启用鉴权时，不要将 `8000` 端口直接暴露到办公网或公网。
+
+#### 6.8.2 上传大小限制
+
+`--max-audio-bytes` 同时约束两条音频入口：
+
+| 入口 | 超限行为 |
+|---|---|
+| `multipart/form-data` 的 `file` | 按 1MB 分块读取，累计超过上限立即返回 `413`，不会完整读入内存 |
+| `audio_url` 远程下载 | 流式下载超过上限立即中止，返回 `400` |
+
+默认 `524288000`（500MB）。本项目 Compose 中显式设为 `104857600`（100MB）：
+
+```text
+--max-audio-bytes 104857600
+```
+
+前置 nginx 时，`client_max_body_size` 必须 **大于等于** 该值，否则请求会在到达服务前被 nginx 以 413 拒绝（见 §10）。
+
 ---
 
 ## 7. 服务验证
@@ -733,6 +793,12 @@ docker logs qwen3-asr 2>&1 | grep -E "粗粒度兜底|未被 item 覆盖"
 
 `POST /v1/audio/transcriptions`（multipart/form-data，OpenAI 兼容扩展）
 
+请求头：
+
+```http
+Authorization: Bearer <ASR_API_KEY>   # 仅当服务端设置了 ASR_API_KEY 时必填
+```
+
 ### 8.2 请求参数
 
 | 字段 | 类型 | 必填 | 说明 |
@@ -746,6 +812,8 @@ docker logs qwen3-asr 2>&1 | grep -E "粗粒度兜底|未被 item 覆盖"
 | `response_format` | string | 否 | `json`（默认）/ `text` / `verbose_json`；**segment 模式固定 json**，配 text/verbose_json 返回 400 |
 | `min_speakers` | int | 否 | 说话人数下限（透传 pyannote，仅 segment 模式有效）；**未传时回退服务级默认 `--diarization-min-speakers`**（§6.3） |
 | `max_speakers` | int | 否 | 说话人数上限（透传 pyannote，仅 segment 模式有效）；**未传时回退服务级默认 `--diarization-max-speakers`**（§6.3） |
+
+> 上传文件与 `audio_url` 下载均受 `--max-audio-bytes` 限制；上传超限返回 `413`，URL 下载超限返回 `400`（§6.8.2）。
 
 **两种模式**：
 
@@ -939,10 +1007,12 @@ nvidia-smi                                 # GPU-Util 0% = 非计算瓶颈
 ## 10. 反向代理配置（前置 nginx 时必改）
 
 ```nginx
-client_max_body_size 500m;   # 1h wav 约 230MB 上传，默认 1MB 会 413
+client_max_body_size 500m;   # 必须 >= ASR 的 --max-audio-bytes；默认 1MB 会 413
 proxy_read_timeout 900s;     # 长音频端到端耗时（含排队等待）
 proxy_send_timeout 900s;
 ```
+
+> 本项目 Compose 将 ASR `--max-audio-bytes` 设为 `104857600`（100MB）。nginx 的 `client_max_body_size` 必须不小于该值，否则请求到不了服务端，只会看到 nginx 的 413。
 
 ---
 
@@ -988,7 +1058,8 @@ proxy_send_timeout 900s;
 | 启动报 `--api-server-count > 1` 不支持 | 多 API server 进程无法继承扩展钩子 | 移除该参数；多实例用负载均衡部署多个单 API server |
 | segment 请求一直排队不放行 | 显存准入未通过（空闲显存 < 任务需求 + reserve） | 查 `/health/detail` 的 `freeVramMb`；调低 `--gpu-memory-utilization`、`--max-concurrent-tasks` 或分卡部署 |
 | 启动即 OOM | gmu 设置过高，扩展模型无显存可用 | 单卡默认拓扑让服务自动注入 0.70；手动指定时参考 §6.6 拓扑表 |
-| 上传 1h 音频 413 / 中途断开 | 前置代理 body/timeout 限制 | §10 nginx 参数 |
+| 上传 1h 音频 413 / 中途断开 | 前置代理 body/timeout 限制，或超过 ASR `--max-audio-bytes` | 先看响应来源：nginx 413 调 §10 `client_max_body_size`；ASR 返回 413 调 `--max-audio-bytes`（§6.8.2） |
+| 请求返回 401 `invalid_api_key` | 服务端设置了 `ASR_API_KEY`，但请求未带或带错 `Authorization: Bearer ...` | 补正确请求头；或清空 `ASR_API_KEY` 恢复匿名调用（§6.8.1） |
 | 转写示例连接被拒 | base-url 端口不对 | 容器内是 80，宿主机经 `-p` 映射的是 8000 |
 | `import torchcodec` warning（libavutil.so.XX cannot open） | torchcodec 与系统 FFmpeg 版本配对提示 | **可忽略**：pyannote 走内存 waveform，不依赖其解码器 |
 | 日志 ERROR `Repo id must be in the form 'repo_name'` | vLLM 对本地路径加载的正常回退日志 | 无害，忽略 |

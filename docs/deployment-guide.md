@@ -298,7 +298,7 @@ import vllm, pyannote.audio, transformers, torchcodec, torch
 from qwen_asr.service.middleware import TranscriptionsMiddleware
 print('smoke OK:', pyannote.audio.__version__, torchcodec.__version__)
 "
-# 预期输出：smoke OK: 4.0.7 0.13.x
+# 预期输出：smoke OK: 4.0.7 0.9.x
 ```
 
 ---
@@ -1061,7 +1061,7 @@ proxy_send_timeout 900s;
 | 上传 1h 音频 413 / 中途断开 | 前置代理 body/timeout 限制，或超过 ASR `--max-audio-bytes` | 先看响应来源：nginx 413 调 §10 `client_max_body_size`；ASR 返回 413 调 `--max-audio-bytes`（§6.8.2） |
 | 请求返回 401 `invalid_api_key` | 服务端设置了 `ASR_API_KEY`，但请求未带或带错 `Authorization: Bearer ...` | 补正确请求头；或清空 `ASR_API_KEY` 恢复匿名调用（§6.8.1） |
 | 转写示例连接被拒 | base-url 端口不对 | 容器内是 80，宿主机经 `-p` 映射的是 8000 |
-| `import torchcodec` warning（libavutil.so.XX cannot open） | torchcodec 与系统 FFmpeg 版本配对提示 | **可忽略**：pyannote 走内存 waveform，不依赖其解码器 |
+| `import torchcodec` 报 `Could not load libtorchcodec`，附 `libavutil.so.57~60 cannot open` + `libtorchcodec_core4.so: undefined symbol: torch_from_blob` | **不是 FFmpeg 缺失**：前几条是 torchcodec 在探测未安装的 FFmpeg 5~8；真正原因是 torchcodec 与 torch 2.9.1 ABI 不匹配（0.13.x 要求 torch≥2.11） | 镜像内降级 `pip3 install -U "torchcodec==0.9.*"`；长期修复用 Dockerfile 的 `torchcodec==0.9.*` pin 重 build |
 | 日志 ERROR `Repo id must be in the form 'repo_name'` | vLLM 对本地路径加载的正常回退日志 | 无害，忽略 |
 | tokenizer 加载 warning（incorrect regex pattern） | 上游 tokenizer 配置提示 | 无害，忽略 |
 | `docker logs -f -tail=1000` 报 `unknown shorthand flag: 'a'` | `-tail` 应为 `--tail` | `docker logs -f --tail=1000 qwen3-asr` |

@@ -97,7 +97,7 @@ DO_NOT_TRACK=1          # 禁用其他工具链统计
 |---|---|---|---|
 | 1 | PyPI 的 `qwen-asr` 不含 segment/说话人功能（未发布） | Dockerfile 改为 `COPY .` 本地源码安装 | ✅ 已提交 `03b8349` |
 | 2 | ~~pyannote 子模型需联网拉全~~ → **不适用**：community-1 子模型随仓库自带（`$model/` 相对路径），本地目录自包含 | 本地目录直载 | ✅ **已实测**（管线完整加载，零网络） |
-| 3 | torchcodec ≥0.14 按 CUDA 13 构建（链接 `libnvrtc.so.13`），CUDA 12.8 镜像内 import 即炸 | Dockerfile pin `torchcodec==0.13.*`（torch 2.9 官方配对） | ✅ 已提交 `4a7f92b`；镜像内复验见 §3.3 |
+| 3 | torchcodec 与 torch 2.9.1 的版本配对：0.13+ 要求 torch≥2.11，import 即 `undefined symbol: torch_from_blob` | Dockerfile pin `torchcodec==0.9.*`（torch 2.9 官方配对；`4a7f92b` 的 0.13.* 已证伪） | ✅ 已修正，镜像内复验见 §3.3 |
 | 4 | ~~pyannote 门控模型 401/403~~ → **不再需要 token**：本地目录加载不鉴权 | — | ✅ 已随本地目录方案消除 |
 | 5 | 国内直连 Docker Hub 超时 | mirror 前缀拉取后 retag（§3.2） | ⚠️ 本会话实测 mirror 可用性波动（daocloud 长时间卡死、1ms 慢），建议多备选 + 代理兜底 |
 | 6 | HF_TOKEN 打进镜像层有泄露风险 | ~~模型外挂缓存卷~~ → 模型外挂目录，全程无 token | ✅ 已消除 |
@@ -166,8 +166,8 @@ print('smoke OK:', pyannote.audio.__version__, torchcodec.__version__)
 "
 ```
 
-预期输出包含 `smoke OK: 4.0.7 0.13.x`。
-**torchcodec 若仅打 warning 而功能 import 通过，可接受**——pyannote 走内存 waveform 输入，不依赖其解码器。
+预期输出包含 `smoke OK: 4.0.7 0.9.x`。
+**torchcodec 必须能 import 成功**：pyannote 虽只打 warning（走内存 waveform，不依赖解码器），但冒烟命令会直接 import torchcodec，版本不匹配时在此硬失败。
 
 ### 3.4 打包模型（本地目录原样打包，无任何下载）
 
@@ -381,7 +381,7 @@ docker exec qwen3-asr python3 /data/shared/Qwen3-ASR/examples/example_segment_ap
 | 构建在 `RUN <<EOF` 处语法报错 | 构建机 Docker < 23（heredoc 不支持） | 升级 Docker，或临时在 Dockerfile 首行加 `# syntax=docker/dockerfile:1`（需能拉取 frontend 镜像） |
 | 构建在 wget CMake 处超时 | `BUNDLE_FLASH_ATTENTION=true` 触发 github 直连 | 离线部署用 `--build-arg BUNDLE_FLASH_ATTENTION=false`（CMake 已条件化跳过） |
 | 启动报 diarizer 加载失败 / 找不到子模型 | models tar 缺 community-1 的 `segmentation/` / `embedding/` / `plda/` 子目录 | §3.4 完整性检查；重新打包（三目录齐全） |
-| 容器内 `import torchcodec` 报 libnvrtc/FFmpeg 错误 | torchcodec 与 torch/CUDA/FFmpeg 二进制配对问题 | 已 pin 0.13.x；若仍 warning 可忽略（功能走内存 waveform，不依赖其解码器） |
+| 容器内 `import torchcodec` 报 `Could not load libtorchcodec`（含 libavutil.so.57~60 缺失 + core4 `undefined symbol: torch_from_blob`） | torchcodec 与 torch 版本不匹配（0.13+ 要求 torch≥2.11），不是 FFmpeg 缺失 | `pip3 install -U "torchcodec==0.9.*"`；重 build 用 Dockerfile 的 0.9.* pin |
 | 启动报 "无法从 vLLM init_app_state 捕获 engine_client" | 不应出现（已修 P0）；若出现说明镜像内代码版本旧 | §3.1 分支检查（HEAD ≥ `603c8f4`） |
 | segment 请求一直排队不放行 | 显存准入未过 | 查 `/health/detail` 空闲显存；调低 `--gpu-memory-utilization` 或降低并发 |
 | 上传 1h 音频 413 / 中途断开 | 前置代理 body/timeout 限制 | §5.4 nginx 参数 |
@@ -393,7 +393,7 @@ docker exec qwen3-asr python3 /data/shared/Qwen3-ASR/examples/example_segment_ap
 
 ### 已知限制（接受并知悉）
 
-- **构建可重复性**：`apt upgrade -y`（系统包随时间漂移）、`torchcodec==0.13.*` 通配（0.13.x 内小版本漂移）、pip 无 lock/constraints——不同时间构建的镜像可能与"已实证依赖链"有偏差。缓解：首次成功构建后 `docker run <image> pip3 freeze > build-manifest.txt` 随产物归档，供后续比对/复现。
+- **构建可重复性**：`apt upgrade -y`（系统包随时间漂移）、`torchcodec==0.9.*` 通配（0.9.x 内小版本漂移）、pip 无 lock/constraints——不同时间构建的镜像可能与"已实证依赖链"有偏差。缓解：首次成功构建后 `docker run <image> pip3 freeze > build-manifest.txt` 随产物归档，供后续比对/复现。
 - **vLLM 私有 API 耦合**：engine_client 注入钩子依赖 vLLM 0.14 的 `init_app_state` 私有结构。版本已 pin（`vllm==0.14.0`）可控；**未来升级 vLLM 必须重新验证该钩子**（多 API server 进程已被显式拒绝，`--api-server-count > 1` 启动即报错）。
 - **镜像体积**：`BUNDLE_FLASH_ATTENTION=false` 时 git-lfs/vim 等仍打入镜像（~200MB 级，相对 15GB 占比小，维持上游行为未裁剪）；CMake 已条件化跳过。
 - **模型版本**：本地 `Qwen3-ASR-1.7B` / `Qwen3-ForcedAligner-0.6B` 快照版本未与 HF 最新对齐检查；功能实测以 §3.5 断网预演为准。

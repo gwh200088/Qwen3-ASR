@@ -15,6 +15,8 @@
 # limitations under the License.
 import base64
 import io
+import logging
+import threading
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Iterable, List, Optional, Tuple, Union
@@ -23,6 +25,8 @@ from urllib.parse import urlparse
 import librosa
 import numpy as np
 import soundfile as sf
+
+logger = logging.getLogger(__name__)
 
 AudioLike = Union[
     str,                      # wav path / URL / base64
@@ -243,15 +247,127 @@ class AudioChunk:
     offset_sec: float
 
 
+#: silero-vad 进程级单例与状态：懒加载、CPU 推理；模型不可用（未安装 / 加载 /
+#: 推理失败）时置 ``_VAD_DISABLED`` 并只告警一次，分块边界自动回退能量法。
+_VAD_MODEL: Any = None
+_VAD_LOCK = threading.Lock()
+_VAD_DISABLED = False
+
+
+def _load_vad_model() -> Any:
+    """加载 silero-vad（进程级单例；权重随 wheel 自带，不联网）。
+
+    Returns:
+        模型句柄；未安装或加载失败时返回 ``None`` 并记录一次性 WARNING。
+        调用方须持有 ``_VAD_LOCK``。
+    """
+    global _VAD_MODEL, _VAD_DISABLED
+    if _VAD_MODEL is not None:
+        return _VAD_MODEL
+    if _VAD_DISABLED:
+        return None
+    try:
+        from silero_vad import load_silero_vad  # 延迟导入：可选依赖
+
+        _VAD_MODEL = load_silero_vad()
+        logger.info("silero-vad 已加载，音频分块边界将优先落在语音停顿处")
+    except Exception as exc:  # ImportError 或模型加载失败
+        _VAD_DISABLED = True
+        logger.warning(
+            "silero-vad 不可用（%s: %s），音频分块边界回退为能量法；"
+            "安装后可启用语音停顿边界（pip install silero-vad）。",
+            type(exc).__name__,
+            exc,
+        )
+    return _VAD_MODEL
+
+
+def _vad_boundary(
+    wav: np.ndarray,
+    sr: int,
+    left: int,
+    right: int,
+    cut: int,
+) -> Optional[int]:
+    """在 ``[left, right)`` 窗口内用 silero-vad 找距 ``cut`` 最近的静音点。
+
+    只对目标切点附近的窗口做 VAD（而非整段音频），因此开销与分块数成正比、
+    与音频总长无关。边界取"距 ``cut`` 最近且落在语音间隙内"的采样点——间隙
+    含 ``cut`` 时边界即 ``cut``，否则取间隙内最靠近 ``cut`` 的端点；并列时取
+    更宽的间隙。
+
+    Args:
+        wav: 单声道 float32 波形。
+        sr: 采样率（silero 按采样率选窗长；本服务恒为 16k）。
+        left / right: 搜索窗口（采样下标，右开）。
+        cut: 目标切点（采样下标）。
+
+    Returns:
+        边界采样下标；VAD 不可用、窗口过短或窗口内没有可用间隙时返回
+        ``None``，由调用方回退能量法。窗口内完全未检出语音时直接返回 ``cut``。
+    """
+    global _VAD_DISABLED
+    if sr != SAMPLE_RATE or right - left < 512:  # silero 16k 窗长 512
+        return None
+    with _VAD_LOCK:
+        model = _load_vad_model()
+        if model is None:
+            return None
+        try:
+            import torch  # 延迟导入：随主依赖存在
+            from silero_vad import get_speech_timestamps
+
+            seg = np.ascontiguousarray(wav[left:right], dtype=np.float32)
+            speech = get_speech_timestamps(
+                torch.from_numpy(seg), model, sampling_rate=int(sr)
+            )
+        except Exception as exc:
+            _VAD_DISABLED = True
+            logger.warning(
+                "silero-vad 推理失败（%s: %s），本次及后续分块边界回退为能量法。",
+                type(exc).__name__,
+                exc,
+            )
+            return None
+    if not speech:
+        return int(cut)  # 窗口内全程未检出语音：任意点都在静音里，取目标点
+    # 语音间隙：窗口起点到首段语音、相邻语音段之间、末段语音到窗口终点
+    gaps: List[Tuple[int, int]] = []
+    if int(speech[0]["start"]) > 0:
+        gaps.append((left, left + int(speech[0]["start"])))
+    for prev, nxt in zip(speech, speech[1:]):
+        gaps.append((left + int(prev["end"]), left + int(nxt["start"])))
+    if int(speech[-1]["end"]) < right - left:
+        gaps.append((left + int(speech[-1]["end"]), right))
+    best: Optional[Tuple[int, int, int]] = None  # (|边界-cut|, -间隙宽, 边界)
+    for g0, g1 in gaps:
+        if g1 <= g0:
+            continue
+        point = int(min(max(cut, g0), g1))
+        key = (abs(point - cut), -(g1 - g0), point)
+        if best is None or key < best:
+            best = key
+    return None if best is None else int(best[2])
+
+
 def split_audio_into_chunks(
     wav: np.ndarray,
     sr: int,
     max_chunk_sec: float,
     search_expand_sec: float = 5.0,
     min_window_ms: float = 100.0,
+    use_vad: bool = True,
 ) -> List[Tuple[np.ndarray, float]]:
     """
-    Split a long audio into chunks close to max_chunk_sec, using a low-energy boundary.
+    Split a long audio into chunks close to max_chunk_sec, cutting at a pause.
+
+    Boundary selection inside the ``±search_expand_sec`` window around the target
+    cut (``start + max_chunk_sec``):
+
+      - ``use_vad=True`` (default): run silero VAD on that window only and put the
+        boundary inside the silence gap closest to the target. Falls back to the
+        energy method when silero-vad is missing/unavailable or no gap is found;
+      - otherwise: pick the lowest short-term-energy point (legacy behaviour).
 
     This implementation guarantees:
       - Concatenating all returned chunks reproduces the original audio exactly
@@ -263,6 +379,7 @@ def split_audio_into_chunks(
         max_chunk_sec: Target max chunk duration in seconds.
         search_expand_sec: Boundary search half-window in seconds.
         min_window_ms: Sliding window in milliseconds for energy estimation.
+        use_vad: Prefer a VAD silence boundary; False forces the energy method.
 
     Returns:
         List[Tuple[np.ndarray, float]]: List of (chunk_wav, offset_sec).
@@ -284,6 +401,8 @@ def split_audio_into_chunks(
 
     start = 0
     offset_sec = 0.0
+    vad_hits = 0
+    vad_fallbacks = 0
 
     while (total_len - start) > max_len:
         cut = start + max_len
@@ -291,21 +410,31 @@ def split_audio_into_chunks(
         left = max(start, cut - expand)
         right = min(total_len, cut + expand)
 
-        if right - left <= win:
-            boundary = cut
-        else:
-            seg = wav[left:right]
-            seg_abs = np.abs(seg)
+        boundary: Optional[int] = None
+        if use_vad:
+            boundary = _vad_boundary(wav, int(sr), left, right, cut)
+            if boundary is not None:
+                boundary = int(min(max(boundary, left), right))
+                vad_hits += 1
+            else:
+                vad_fallbacks += 1
 
-            window_sums = np.convolve(seg_abs, np.ones(win, dtype=np.float32), mode="valid")
+        if boundary is None:
+            if right - left <= win:
+                boundary = cut
+            else:
+                seg = wav[left:right]
+                seg_abs = np.abs(seg)
 
-            min_pos = int(np.argmin(window_sums))
+                window_sums = np.convolve(seg_abs, np.ones(win, dtype=np.float32), mode="valid")
 
-            wstart = min_pos
-            wend = min_pos + win
-            local = seg_abs[wstart:wend]
-            inner = int(np.argmin(local))
-            boundary = left + wstart + inner
+                min_pos = int(np.argmin(window_sums))
+
+                wstart = min_pos
+                wend = min_pos + win
+                local = seg_abs[wstart:wend]
+                inner = int(np.argmin(local))
+                boundary = left + wstart + inner
 
         boundary = int(max(boundary, start + 1))
         boundary = int(min(boundary, total_len))
@@ -319,6 +448,12 @@ def split_audio_into_chunks(
     tail = wav[start:total_len]
     chunks.append((tail, offset_sec))
 
+    if use_vad:
+        logger.info(
+            "音频分块 %d 块（单块上限 %.0fs）：VAD 停顿边界 %d 个，能量法回退 %d 个",
+            len(chunks), float(max_chunk_sec), vad_hits, vad_fallbacks,
+        )
+
     # Pad too-short chunks to at least MIN_ASR_INPUT_SECONDS (zero-padding at tail)
     min_len = int(MIN_ASR_INPUT_SECONDS * sr)
     padded: List[Tuple[np.ndarray, float]] = []
@@ -330,6 +465,54 @@ def split_audio_into_chunks(
     chunks = padded
 
     return chunks
+
+
+#: 块边界补空格判定——前块末字符属于此集合（ASCII 字母数字 / ASCII 标点与闭合符）
+#: 且后块首字符属于 ``_CHUNK_SPACE_HEAD`` 时，在两块之间插入一个空格
+_CHUNK_SPACE_TAIL = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.?!,;:)]}\"'"
+)
+#: 块边界补空格判定——后块首字符属于此集合（ASCII 字母数字 / 开引号）
+_CHUNK_SPACE_HEAD = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789(\"'"
+)
+
+
+def join_chunk_texts(texts: Iterable[Optional[str]]) -> Tuple[str, List[int]]:
+    """拼接各分块的 ASR 文本，并在英文/中英混排的块边界补一个空格。
+
+    分块各自做 ASR 且 ``parse_asr_output`` 会去掉块文本首尾空白，直接用空串
+    拼接会让相邻两块的英文单词粘连（``word`` + ``next`` → ``wordnext``）或句点
+    后缺空格（``.`` + ``The`` → ``.The``）。本函数仅在"前块以 ASCII 字母数字/
+    ASCII 标点/闭合符结尾、后块以 ASCII 字母数字/开引号开头"时插入一个空格；
+    中文及中英相接不插空格，保持既有行为。
+
+    注意：单词恰好被切在块边界（``hel`` | ``lo``）时补空格后仍是 ``hel lo``——
+    ``split_audio_into_chunks`` 的 VAD 停顿分块正是为了避免这种情况。
+
+    Args:
+        texts: 各块文本（``None`` 视为空串，兼容 SDK 侧的 ``out_texts`` 列表）。
+
+    Returns:
+        ``(full_text, offsets)``：``offsets[i]`` 为第 ``i`` 块文本在 ``full_text``
+        中的起始字符下标（已计入补入的空格），供按字符区间定位各块的调用方使用。
+    """
+    parts: List[str] = []
+    offsets: List[int] = []
+    pos = 0
+    prev_tail = ""
+    for item in texts:
+        text = item or ""
+        offsets.append(pos)
+        if text and prev_tail and prev_tail in _CHUNK_SPACE_TAIL and text[0] in _CHUNK_SPACE_HEAD:
+            parts.append(" ")
+            pos += 1
+            offsets[-1] = pos
+        parts.append(text)
+        pos += len(text)
+        if text:
+            prev_tail = text[-1]
+    return "".join(parts), offsets
 
 
 def detect_and_fix_repetitions(text, threshold=20):

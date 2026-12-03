@@ -1,7 +1,7 @@
 # Qwen3-ASR segment 时间戳 + 说话人识别服务 · 部署操作手册
 
-> 推荐镜像：`qwen3-asr-offline:cu128-align-fallback`（= punct2 + 对齐逐块空 items 兜底 + **文本优先切分解耦**，见 §2.5）
-> 上一代镜像：`qwen3-asr-offline:cu128-punct2`（纯标点切分模式 + 说话人调参 + CAM++ 中文声纹，2026-08-24 容器内全量验证通过）；`qwen3-asr-offline:cu128-punct`（标点感知分段 v1）；`qwen3-asr-offline:cu128-hotfix`（基础镜像 + 3 项实机运行时修复）
+> 推荐镜像：`qwen3-asr-offline:cu128-vad-punct`（= diarize-tune + **ASCII 句点智能切分** + **silero-vad 停顿分块** + torchcodec 0.9.x 修正，见 §2.7）
+> 上一代镜像：`qwen3-asr-offline:cu128-align-fallback`（= punct2 + 对齐逐块空 items 兜底 + **文本优先切分解耦**，见 §2.5）；`qwen3-asr-offline:cu128-punct2`（纯标点切分模式 + 说话人调参 + CAM++ 中文声纹，2026-08-24 容器内全量验证通过）；`qwen3-asr-offline:cu128-punct`（标点感知分段 v1）；`qwen3-asr-offline:cu128-hotfix`（基础镜像 + 3 项实机运行时修复）
 > 基础镜像：`qwen3-asr-offline:cu128`（基于 `dev` 分支构建，`BUNDLE_FLASH_ATTENTION=false`）
 >
 > **镜像 tag 说明**：本版沿用 `cu128-align-fallback` 这个 tag 名（构建时未改名），但其内容除对齐兜底修复外，还包含 §2.5 的文本优先切分重构。若构建时使用了其他 tag，全文镜像名请对应替换。
@@ -33,7 +33,9 @@
 | `qwen3-asr-offline:cu128-hotfix` | 基础镜像 + 3 个运行时修复（Dockerfile-qwen3-asr-hotfix，§2.1） | 历史版本 |
 | `qwen3-asr-offline:cu128-punct` | hotfix + 标点感知分段 v1（Dockerfile-qwen3-asr-punct，代码全量覆盖） | 上一代 |
 | `qwen3-asr-offline:cu128-punct2` | punct + 纯标点切分模式 + 说话人调参 + CAM++ 中文声纹（Dockerfile-qwen3-asr-punct2，代码全量覆盖，§2.4） | 上一代 |
-| `qwen3-asr-offline:cu128-align-fallback` | punct2 + 对齐逐块空 items 兜底 + **文本优先切分解耦**（Dockerfile-qwen3-asr-align-fallback，代码全量覆盖，§2.5） | **生产部署用这个** |
+| `qwen3-asr-offline:cu128-align-fallback` | punct2 + 对齐逐块空 items 兜底 + **文本优先切分解耦**（Dockerfile-qwen3-asr-align-fallback，代码全量覆盖，§2.5） | 上一代 |
+| `qwen3-asr-offline:cu128-diarize-tune` | align-fallback + `--diarization-min-cluster-size`（Dockerfile-qwen3-asr-diarize-tune，§2.6） | 上一代 |
+| `qwen3-asr-offline:cu128-vad-punct` | diarize-tune + **ASCII 句点智能切分** + **silero-vad 停顿分块** + 块边界补空格 + torchcodec 0.9.x（Dockerfile-qwen3-asr-vad-punct，依赖 + 代码全量覆盖，§2.7） | **生产部署用这个** |
 
 ### 2.1 hotfix 镜像包含的修复（2026-08-20 GPU 实机首跑发现）
 
@@ -199,6 +201,82 @@ mock 端到端（驱动真实 _run_asr_align）        13/13 通过，原失败�
 内网重新构建（免重传 15GB 镜像，构建上下文仅 ~780KB）的完整操作步骤、启动命令与
 回滚方法见 **`docs/intranet-incremental-build.md`**。
 
+### 2.7 vad-punct 镜像新增能力（分支 feat/vad-chunk-smart-period）
+
+在 diarize-tune 之上再叠加一层（`docker/Dockerfile-qwen3-asr-vad-punct`）。与之前的
+纯代码覆盖不同，**本版新增一个依赖**：`silero-vad==6.2.3`（JIT 模型权重随 wheel 自带，
+运行时不联网，仅依赖镜像内已有的 torch）；同时把 torchcodec 降级到 **0.9.x**（现网基础
+镜像内仍是 0.13.0，与 torch 2.9.1 ABI 不匹配，见 §11 #6）。`segments[]` 字段零变化。
+
+**1. ASCII 句点智能切分（`--period-split-rule {smart,legacy}`，缺省 `smart`）**
+
+修复"任何 ASCII `.` 都被当成句末标点"导致的误切：
+
+| 文本 | 旧规则（legacy） | 新规则（smart） |
+|---|---|---|
+| `金额3.14万元。` | `金额3.` / `14万元。` | `金额3.14万元。` |
+| `版本1.2.3 发布。` | 3 段 | 1 段 |
+| `Mr. Smith came. He left.` | `Mr. ` / `Smith came. ` / `He left.` | `Mr. Smith came. ` / `He left.` |
+| `No. 5 is here. OK.` | `No. ` / `5 is here. ` / `OK.` | `No. 5 is here. ` / `OK.` |
+| `U.S.A. Then` | `U.` / `S.` / `A. ` / `Then` | `U.S.A. ` / `Then` |
+| `www.example.com` | 3 段 | 1 段 |
+
+规则（三条同时满足才算句末句点，见 `pipeline._is_sentence_period`）：
+
+1. 不是小数——点前一点与点后一位都是 ASCII 数字（`3.14` / `1.2.3`）；
+2. 点串（含闭合引号/括号）之后不是 ASCII 字母/数字——排除 `U.S.A` / `www.example.com`
+   / `No.5`；**中文之间无空格的 `戊.己` 仍按句末处理**（与旧行为一致）；
+3. 点前的 ASCII 词不在有限缩写表（`mr mrs ms dr prof sr jr st mt no fig vs etc co ltd
+   inc dept est approx corp e.g i.e a.m p.m ph.d b.a m.a u.s u.k u.n`）。
+
+`。！？；!?;` 与换行的切点语义不变；`--punctuation-split off` 时本参数被忽略（启动打
+WARNING）。回退：`--period-split-rule legacy` 恢复"见点就切"。
+
+**2. silero-vad 停顿分块（`--audio-chunk-boundary {vad,energy}`，缺省 `vad`）**
+
+长音频分块（segment 模式 180s / 标准模式 1200s）的切点，从"目标切点 ±5s 内最低能量点"
+改为"目标切点 ±5s 内**距目标最近的语音停顿（silero VAD 静音间隙）**"：
+
+- 只对目标切点附近的 10s 窗口做 VAD，开销与分块数成正比、与音频总长无关（实测 400s
+  音频 3 块约 0.16s，含模型加载）；
+- 窗口内没有可用间隙、silero-vad 未安装/加载失败/推理失败 → **自动回退能量法**，
+  只告警一次，服务不中断；`--audio-chunk-boundary energy` 强制旧行为；
+- 不变量不变：分块首尾相接、拼接与原音频逐采样一致、短块补零逻辑不变；
+- 日志：每次分块一条 INFO `音频分块 N 块（单块上限 Xs）：VAD 停顿边界 a 个，能量法回退 b 个`。
+
+**3. 分块文本拼接补空格（`join_chunk_texts`）**
+
+各块 ASR 文本此前直接用空串拼接，英文/中英混排的块边界会粘连（`word` + `next` →
+`wordnext`、`.` + `The` → `.The`）。现在仅当"前块以 ASCII 字母数字/ASCII 标点/闭合符
+结尾、后块以 ASCII 字母数字/开引号开头"时插入一个空格；中文及中英相接不插空格，
+既有行为不变。兜底块的字符区间（`coarse_char_spans`）按同一份偏移计算，不受补空格影响。
+
+**行为变化（升级时需知悉）**
+
+| # | 变化 | 说明 |
+|---|---|---|
+| 1 | 含小数/缩写/域名的句子不再被切碎 | 断言 `segments` 数量或段文本的下游逻辑需复核 |
+| 2 | 长音频分块位置可能变化（落在停顿处） | 块级 ASR 文本随之微变；`max-num-batched-tokens ≥ 8192` 的要求不变 |
+| 3 | 英文块边界多一个空格 | 仅影响 `text` / `segments[].text` 的英文空格，属修复 |
+
+**已知局限**：缩写表是有限集合，未收录的缩写（如 `Ph.D.` 之外的生僻缩写）仍会切开；
+一个单词恰好被切在块边界时补空格后仍会得到 `hel lo`（VAD 分块正是为避免这种情况）。
+详见 §12。
+
+**构建**：联网构建一条命令；内网离线构建需先下载两个 wheel（`silero-vad` 11.3MB +
+`torchcodec` 2.0MB，`--no-deps`），步骤见 **`docs/intranet-incremental-build.md` §12**。
+
+**验证结论**（构建机容器内验证，可复现）：
+
+```
+pipeline.self_test()                                  通过（含新增第 21 组句点规则断言）
+join_chunk_texts                                      7 组断言通过
+VAD 分块（真实语音样本拼接 400s）                      边界 181.622s / 359.632s 均落在语音间隙内
+                                                      能量法为 177.898s / 354.035s；拼接逐采样一致
+VAD 不可用回退                                        结果与能量法逐采样一致
+overlay 镜像构建（在线 / 离线 wheel 两种方式）          均成功，构建期校验通过
+```
+
 ---
 
 ## 3. 部署前提（目标机要求）
@@ -267,6 +345,16 @@ docker run --rm --entrypoint sh qwen3-asr-offline:cu128-align-fallback -c \
 # 输出 ≥ 1 = 含文本优先切分解耦（§2.5）；报错或输出 0 = 旧镜像
 ```
 
+**判别是否 vad-punct**（含句点智能规则 + silero-vad 分块 + torchcodec 0.9.x）：
+
+```bash
+docker run --rm --entrypoint sh qwen3-asr-offline:cu128-vad-punct -c \
+  "grep -c '_is_sentence_period' /usr/local/lib/python3.10/dist-packages/qwen_asr/service/pipeline.py \
+   && grep -c '_vad_boundary' /usr/local/lib/python3.10/dist-packages/qwen_asr/inference/utils.py \
+   && pip3 show silero-vad torchcodec 2>/dev/null | grep -E '^(Name|Version)'"
+# 前两项均输出 ≥ 1，且 Version 为 silero-vad 6.2.3 / torchcodec 0.9.x = vad-punct
+```
+
 > 若上一步判别为旧镜像，或需回退，见 §9 运维表的"更新代码 / 回滚"两行。
 
 ### 5.2 解包模型
@@ -292,13 +380,15 @@ tar xzf qwen3-asr-models.tar.gz -C /data/models
 ### 5.3 冒烟验证（镜像内依赖完整性，可选但推荐）
 
 ```bash
-docker run --rm qwen3-asr-offline:cu128-align-fallback python3 -c "
+docker run --rm qwen3-asr-offline:cu128-vad-punct python3 -c "
 import warnings; warnings.filterwarnings('ignore')
 import vllm, pyannote.audio, transformers, torchcodec, torch
+import silero_vad
 from qwen_asr.service.middleware import TranscriptionsMiddleware
+silero_vad.load_silero_vad()
 print('smoke OK:', pyannote.audio.__version__, torchcodec.__version__)
 "
-# 预期输出：smoke OK: 4.0.7 0.9.x
+# 预期输出：smoke OK: 4.0.7 0.9.x（silero-vad 可加载且不报错；旧镜像无 silero_vad 会在此 ImportError）
 ```
 
 ---
@@ -323,6 +413,11 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 ```
 
 首次启动加载三个模型约需 **1~3 分钟**，用 `docker logs -f qwen3-asr` 观察，看到 vLLM `Uvicorn running on ...` 即就绪。
+
+> **使用 vad-punct 镜像（§2.7）**：启动命令不变，只把镜像名替换为 `qwen3-asr-offline:cu128-vad-punct`。
+> 新增的 `--period-split-rule smart` / `--audio-chunk-boundary vad` 均为缺省值，无需显式传入；
+> 启动日志应出现 `音频分块边界检测：silero-vad（语音停顿）`，若出现 `未安装 silero-vad`
+> WARNING 说明用错了镜像（会自动回退能量法，服务仍可用）。
 
 > **`--max-num-batched-tokens 8192` 必须加**：vLLM 默认值 2048 会导致长音频请求停滞卡死（详见 §11 #2），该参数是本次实机调试确认的关键修复。
 
@@ -379,6 +474,8 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 | `--segment-gap-threshold` | `2.0` | 相邻词之间**无句末标点**时触发切分的静音间隙阈值（秒，含边界值）；句末标点处恒切分；**仅 hybrid 切分模式生效**（punctuation 模式下为无操作参数，切分规则详见 §8.3.3） |
 | `--punctuation-split` | `on` | 句末标点硬切分开关（`on`/`off`）：`on` 时句末标点处恒切分（切分维度模式由 `--segment-split-mode` 选择）；`off` 为纯间隙切分（segment-split-mode 被忽略，段文本标点恢复现状语义）。pre-punct 旧行为回退组合 = `off` + `--segment-gap-threshold 0.8`（见 §8.3.3） |
 | `--segment-split-mode` | `punctuation` | segment 切分维度模式（仅 `--punctuation-split on` 时生效）：`punctuation`（默认，只按**句末标点 + 段长兜底**切分，静音间隙与句中说话人变化不切——修复"一句话被拆成两段"）/ `hybrid`（标点 + 间隙 + 说话人变化三维混合，上一代 punct 行为；`--segment-gap-threshold` 与 `--speaker-merge-gap` 仅此模式生效） |
+| `--period-split-rule` | `smart` | ASCII 句点规则（`smart`/`legacy`，仅 `--punctuation-split on` 时生效，vad-punct 镜像）：`smart`（默认）仅句末句点切分——小数 `3.14`、常见缩写 `Mr.`/`No.`、点后紧跟字母的 `U.S.A.`/域名不切；`legacy` 恢复"任何句点都切"的旧行为。规则细节与缩写表见 §2.7 / §8.3.3 |
+| `--audio-chunk-boundary` | `vad` | 长音频分块（segment 模式 180s / 标准模式 1200s）的边界检测（vad-punct 镜像）：`vad`（默认）silero-vad 在目标切点 ±5s 内找语音停顿，不可用时自动回退能量法并只告警一次；`energy` 强制最低能量点（上一代行为）。分块不变量（拼接逐采样一致）不受影响 |
 | `--max-segment-seconds` | `30.0` | segment 最大段长（秒） |
 | `--align-batch-size` | `4` | 对齐批大小（亦为标准模式 ASR 并发上限） |
 | `--speaker-attribution` | `word` | 说话人归属模式：`word`（默认，词中点投票归属；说话人变化切分与同人二次聚合仅 hybrid 切分模式生效，见 §8.3.3）/ `segment`（段级重叠投票，升级前行为）。两种模式下逐块对齐容错与粗段兜底均生效 |
@@ -920,12 +1017,13 @@ segment 切分利用 ASR 文本自带的句末标点，切分维度由 `--segmen
 
 | # | 切分条件 | 说明 |
 |---|---|---|
-| 1 | 句末标点硬边界 | **扫描全文**：句末标点连续串（`。！？；.!?;` 及换行）**及其后空白**之后落切点 → **恒切分，无视时间间隙**；`--punctuation-split off` 时关闭 |
+| 1 | 句末标点硬边界 | **扫描全文**：句末标点连续串（`。！？；.!?;` 及换行）**及其后空白**之后落切点 → **恒切分，无视时间间隙**；`--punctuation-split off` 时关闭。**ASCII `.` 在 `--period-split-rule smart`（vad-punct 镜像默认）下须先通过智能规则**（非小数、点后不是 ASCII 字母/数字、点前词不在缩写表，§2.7）；`legacy` 恢复"见点就切" |
 | 2 | 段长 > `--max-segment-seconds` | 默认 30s 强切——**punctuation 模式下唯一的非标点切分来源** |
 | 3 | 跨对齐失败块边界 | 兜底块（§8.3.2）的字符区间边界**强制切分**——正常段不横跨兜底块文本（两模式均生效） |
 
 - **静音间隙与句中说话人变化均不触发切分**：一句话只要没有句末标点就不会被拆开（直接修复"一句话被拆成两段"）；代价是句中快速换人（无标点）时两人合入同一 segment，`speaker` 由段内词归属投票决定、`speakers` 为去重集合（§8.3.1）；
 - **逗号/顿号不是切分点**：`，、,` 保留段内，符合"一句话一个分段"；
+- **ASCII 句点不是无条件切分点**（vad-punct，`--period-split-rule smart`）：`3.14` / `1.2.3` / `Mr. Smith` / `No. 5` / `U.S.A.` / `www.example.com` 不再被切碎；中文之间无空格的 `戊.己` 仍切（旧行为）；缩写表有限，未收录缩写仍会切（§12）；
 - ASR 不输出标点时全部边界按段长兜底（30s）处理。
 
 **hybrid 模式（上一代 punct 行为）**——标点 + 间隙 + 说话人三维混合：
@@ -954,7 +1052,7 @@ segment 切分利用 ASR 文本自带的句末标点，切分维度由 `--segmen
 **回退与降级**：
 
 - 句中静音间隙/说话人变化导致的拆段 → 默认 punctuation 模式已消除；若仍出现，检查启动命令是否显式配置了 `--segment-split-mode hybrid`（误配置回退了行为）；
-- 线上标点误切（如英文缩写句点，见 §12）→ `--punctuation-split off` 即时关闭标点切分（纯间隙切分，阈值仍 2.0s，无需降级版本）；
+- 线上标点误切（英文缩写句点、小数被切，见 §12）→ vad-punct 镜像默认 `--period-split-rule smart` 已修复；仍误切时可用 `--punctuation-split off` 整体关闭标点切分（纯间隙切分，阈值仍 2.0s，无需降级版本）；
 - 完整 pre-punct 旧行为 → `--punctuation-split off --segment-gap-threshold 0.8`（此组合下 word 模式同人聚合恢复旧活性）；
 - ~~对齐词文本匹配失败 → 整体回退为 30s 均匀粗块~~ —— **本版已取消该回退**：切点由文本扫描独立决定，单 token 失配不再影响标点切分；`--segment-split-mode hybrid` 也无需再为"缩写密集内容"显式配置。
 
@@ -988,7 +1086,7 @@ OpenAI 风格 `{"error": {"message": ..., "type": "invalid_request_error", ...}}
 | 启动（已创建） | `docker start qwen3-asr` |
 | 重启 | `docker restart qwen3-asr` |
 | 删除容器 | `docker rm -f qwen3-asr` |
-| 更新代码（新镜像） | **轻量构建（推荐）**：把 `docker/Dockerfile-qwen3-asr-align-fallback` 与整个 `qwen_asr/` 目录（~600KB）传到目标机 `/data/patch/` → `cd /data/patch && docker build -t qwen3-asr-offline:cu128-align-fallback .`（基于目标机已有 `qwen3-asr-offline:cu128-punct`，秒级完成；只有 punct2 时先 `docker tag ...punct2 ...punct`，见 §2.4 末）→ `docker rm -f` 旧容器 → 重新 `docker run`（模型目录不动）；**传统 tar 分发**：构建机重 build → `docker save \| gzip > xxx.tar.gz` → 目标机 `docker load` → 重建容器 |
+| 更新代码（新镜像） | **轻量构建（推荐）**：vad-punct 版步骤见 `docs/intranet-incremental-build.md` §12（构建上下文 = Dockerfile + `qwen_asr/` + `docker/wheels/`；离线时先把两个 wheel 传入 `docker/wheels/`，在线时该目录可为空）→ `docker rm -f` 旧容器 → 重新 `docker run`（模型目录不动）；仅代码覆盖的旧版叠加（align-fallback / diarize-tune）见 §2.5 / §2.6；**传统 tar 分发**：构建机重 build → `docker save \| gzip > xxx.tar.gz` → 目标机 `docker load` → 重建容器 |
 | 更新模型 | 替换 `/data/models` 下对应目录 → `docker restart qwen3-asr`（镜像不动） |
 | 回滚 | 保留旧 tar 包 → `docker load` 旧镜像 → 重建容器 |
 
@@ -1062,6 +1160,10 @@ proxy_send_timeout 900s;
 | 请求返回 401 `invalid_api_key` | 服务端设置了 `ASR_API_KEY`，但请求未带或带错 `Authorization: Bearer ...` | 补正确请求头；或清空 `ASR_API_KEY` 恢复匿名调用（§6.8.1） |
 | 转写示例连接被拒 | base-url 端口不对 | 容器内是 80，宿主机经 `-p` 映射的是 8000 |
 | `import torchcodec` 报 `Could not load libtorchcodec`，附 `libavutil.so.57~60 cannot open` + `libtorchcodec_core4.so: undefined symbol: torch_from_blob` | **不是 FFmpeg 缺失**：前几条是 torchcodec 在探测未安装的 FFmpeg 5~8；真正原因是 torchcodec 与 torch 2.9.1 ABI 不匹配（0.13.x 要求 torch≥2.11） | 镜像内降级 `pip3 install -U "torchcodec==0.9.*"`；长期修复用 Dockerfile 的 `torchcodec==0.9.*` pin 重 build |
+| 启动日志 WARNING `未安装 silero-vad` / `silero-vad 不可用` | 用了不含 silero-vad 的旧镜像，或 vad-punct 镜像构建时 wheel 未安装成功 | 服务仍可用（分块边界自动回退能量法）；需停顿分块请换 `cu128-vad-punct` 镜像（§5.1 判别） |
+| 请求日志 WARNING `silero-vad 推理失败` | VAD 推理异常（模型损坏 / torch 版本不匹配） | 只告警一次并回退能量法，服务不中断；排查可执行 §5.3 冒烟里的 `silero_vad.load_silero_vad()` |
+| 请求日志 INFO `音频分块 N 块…能量法回退 b 个`（b > 0） | 目标切点 ±5s 窗口内没有可用停顿（连续语流/强噪声），或 VAD 未命中 | 属预期回退，分块不变量不受影响；若长期 b ≈ 全部块数，检查音频是否为人声（VAD 对纯噪声/合成音不敏感） |
+| 英文转写块边界出现 `wordnext` / `.The` 粘连 | 旧镜像各块文本直接用空串拼接 | vad-punct 已修复（`join_chunk_texts` 块边界补空格）；升级镜像即可 |
 | 日志 ERROR `Repo id must be in the form 'repo_name'` | vLLM 对本地路径加载的正常回退日志 | 无害，忽略 |
 | tokenizer 加载 warning（incorrect regex pattern） | 上游 tokenizer 配置提示 | 无害，忽略 |
 | `docker logs -f -tail=1000` 报 `unknown shorthand flag: 'a'` | `-tail` 应为 `--tail` | `docker logs -f --tail=1000 qwen3-asr` |
@@ -1079,9 +1181,11 @@ proxy_send_timeout 900s;
 - **兜底段时间戳为估算值**（§8.3.2）：兜底块内各段的 `start`/`end` 是按字符偏移在块区间上**线性分摊**的估算值，不是对齐实测值。仅供分段参考，不适合做逐字级定位。
 - **兜底块内无标点时仍为整块一段**（§8.3.2）：兜底块内部完全没有句末标点时，仍产出与块等长的单段（最长 180s）。**这是刻意保留的**——再按段长切碎只会把线性估算伪装成精确时间戳，反而误导下游。若确有业务影响，正确方向是让对齐器对兜底块也产出时间戳，而非在切分层切分估算。
 - **段文本可能以空白结尾**（§8.3.3）：句末标点之后的空白归入前一段，故段文本可能出现尾部空格（如 `"Hello, world. "`）。这是保证 `"".join(segments[].text) == text` 的必要条件——此前该空白被丢弃，反而导致拼接有损。
-- **英文缩写句点误切**（标点切分，§8.3.3）：`Mr. Smith` 类缩写句点被视为句末标点触发误切。线上出现误切可 `--punctuation-split off` 即时关闭。
+- **英文缩写句点误切**（标点切分，§8.3.3）：**vad-punct 镜像已修复**（`--period-split-rule smart`）——`Mr. Smith` / `No. 5` / `3.14` / `U.S.A.` / `www.example.com` 不再被切碎。剩余局限：缩写表是有限集合，未收录的缩写（如某些专业缩写）仍会被切开；中文之间无空格的 `戊.己` 仍按句末切（刻意保留旧行为）。需要完全恢复旧行为用 `--period-split-rule legacy`，需要整体关闭标点切分用 `--punctuation-split off`。
   - 已改善项：词内含句点的 token（`U.S.A.`/`3.14`/`0.35`）经对齐清洗为 `USA`/`314`/`035` 后，此前会因全文匹配失败导致**整份音频标点切分失效**；本版改为局部回退，只损失该 token 自身的时间锚点，其余标点切分不受影响。
 - **短插话保护区间收窄**（hybrid 切分模式，§8.3.3）：无标点处 0.8~2.0s 间隙不再切分，原"未转写短插话保护"（间隙内他人 turn ≥ 0.3s 阻止合并）在该区间不再触发——间隙里的未转写插话不再以"段间隙"形式保留；保护仍在实际发生的切分（间隙 ≥ 2.0s、标点边界、说话人变化）后的合并判定中生效。punctuation 切分模式下间隙切分整体关闭，保护仅存在于切分后合并判定（不跨标点/失败块边界）。
 - **无标点文本段变长**（标点切分，§8.3.3）：ASR 不输出标点时，hybrid 模式全部边界按 2.0s（原 0.8s）切分、punctuation 模式按段长兜底切分，段更长，均受 `--max-segment-seconds` 30s 上限约束。
 - **item 文本完全失配时的退化**：若某段的对齐 item 文本在全文里一个都匹配不上（极罕见），该段文本退化为 item 文本拼接，此时**拼接不再无损**。可结合 §7.4 校验 3 的兜底日志定位。
+- **音频分块边界依赖 silero-vad 的检出**（§2.7）：VAD 只在目标切点 ±5s 窗口内找停顿，窗口内没有可用停顿（连续语流、强噪声、纯合成音）时回退能量法；单词恰好被切在块边界时，块边界补空格后仍会得到 `hel lo`——这是分块 ASR 的固有风险，VAD 分块只是把概率降到最低。
+- **分块位置与旧镜像不同**（§2.7）：同一音频在 vad-punct 镜像上的分块切点与旧镜像（能量法）不同，块级 ASR 文本可能在块边界附近有细微差异；对比回归时用 `--audio-chunk-boundary energy` 对齐旧行为。
 - **word 粒度未支持**：`timestamp_granularities[]=word` 返回 400。

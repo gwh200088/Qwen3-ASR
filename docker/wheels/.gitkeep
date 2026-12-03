@@ -1,0 +1,4 @@
+# 离线构建时把 wheel 放在本目录（构建上下文按 docker/wheels/ 相对路径取）：
+#   pip download --no-deps "silero-vad==6.2.3" "torchcodec==0.9.*" -d docker/wheels/ \
+#     --python-version 3.10 --platform manylinux_2_28_x86_64 --only-binary=:all:
+# 本文件本身不参与安装；目录为空（只有本文件）时 Dockerfile 走 pip 源在线安装。

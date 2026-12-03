@@ -38,6 +38,7 @@ from .utils import (
     AudioChunk,
     AudioLike,
     chunk_list,
+    join_chunk_texts,
     merge_align_results,
     merge_languages,
     normalize_audios,
@@ -438,7 +439,8 @@ class Qwen3ASRModel:
 
         results: List[ASRTranscription] = []
         for i in range(n):
-            merged_text = "".join([t for t in out_texts[i] if t is not None])
+            # 块文本拼接：英文/中英混排的块边界补一个空格（避免 wordnext / .The 粘连）
+            merged_text, _ = join_chunk_texts(out_texts[i])
             merged_language = merge_languages(out_langs[i])
             merged_align = None
             if return_time_stamps:

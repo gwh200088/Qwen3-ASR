@@ -61,8 +61,11 @@ Qwen3-ASR segment 级时间戳 + 说话人识别 API 调用示例（OpenAI 兼�
      （vLLM 独占 GPU0，可用满 0.9）；
    - 三卡：``--aligner-device cuda:1 --diarizer-device cuda:2``（各自独占，显存互不竞争）。
 
-5. 依赖：``pip install qwen-asr[vllm,diarization]``；系统需安装 ffmpeg
-   （torchcodec 依赖）。
+5. 依赖：``pip install qwen-asr[vllm,diarization,vad]``；系统需安装 ffmpeg
+   （torchcodec 依赖，torch 2.9 须配 ``torchcodec==0.9.*``）；``vad`` 可选——
+   silero-vad 用于长音频分块的语音停顿边界（权重随 wheel 自带、不联网），
+   未安装时分块边界自动回退能量法。segment 切分默认按句末标点，ASCII 句点走
+   智能规则（``--period-split-rule smart``：小数/缩写/域名不切）。
 
 6. 与 OpenAI 标准的差异：OpenAI 规范中 ``segment`` 粒度配 ``verbose_json``
    返回无说话人的标准 segments；本服务将 ``segment`` 粒度定义为

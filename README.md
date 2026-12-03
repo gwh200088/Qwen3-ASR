@@ -131,6 +131,13 @@ pip install -e .
 # pip install -e ".[vllm]"
 ```
 
+> **Segment timestamps + speaker diarization service (this fork)**: install the extra groups
+> with `pip install -e ".[vllm,diarization,vad]"` and start with `qwen-asr-serve`.
+> `vad` pulls in `silero-vad`, used to place long-audio chunk boundaries on speech pauses
+> (weights ship inside the wheel, no network needed at run time; chunking automatically falls
+> back to the legacy energy method when it is missing). Deployment and parameters:
+> `docs/deployment-guide.md`.
+
 Additionally, we recommend using FlashAttention 2 to reduce GPU memory usage and accelerate inference speed, especially for long inputs and large batch sizes.
 
 ```bash

@@ -15,6 +15,10 @@ parts/
 sdist/
 var/
 wheels/
+# 例外：docker/wheels/ 目录本身保留（vad-punct 离线构建的 wheel 放置处），目录内文件仍不入库
+!docker/wheels/
+docker/wheels/*
+!docker/wheels/.gitkeep
 *.egg-info/
 .installed.cfg
 *.egg

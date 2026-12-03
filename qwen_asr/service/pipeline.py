@@ -543,6 +543,7 @@ def _split_text_spans(
     full_text: str,
     coarse_char_spans: Optional[List[Tuple[int, int]]] = None,
     split_on_punctuation: bool = True,
+    period_split_rule: str = "smart",
 ) -> List[_TextSpan]:
     """Layer 1：按句末标点划分 ``full_text``（纯文本，零 aligner 依赖）。
 
@@ -553,6 +554,11 @@ def _split_text_spans(
       ``puncts`` 列表与「末段尾部标点追加」逻辑整体退场；
     - **粗粒度兜底块字符区间的起点与终点**：正常段不得横跨兜底块文本，替代
       既有 ``_gap_blocked`` 的**时间域**判定，改由字符域精确切割。
+
+    ASCII 句点 ``.`` 在 ``period_split_rule="smart"``（默认）下不再无条件视为
+    句末：小数（``3.14``）、常见缩写（``Mr.`` / ``No.``）、点后紧跟字母的
+    首字母缩略与域名（``U.S.A`` / ``www.example.com``）不切，规则见
+    ``_is_sentence_period``；``"legacy"`` 恢复"见点就切"的旧行为。
 
     段文本即 ``full_text[c_start:c_end]`` 原样切片。既有实现是**截取**
     （``full_text[首匹配起点:末匹配终点]``），between-span 中的字符必然丢失
@@ -565,6 +571,9 @@ def _split_text_spans(
             ``coarse_chunks`` 一一对应；``(-1, -1)`` 表示未定位，忽略。
         split_on_punctuation: False 时只按粗段边界切分（对应
             ``punctuation_split=False`` 的纯间隙行为）。
+        period_split_rule: ASCII 句点规则——``"smart"``（默认，仅句末句点切）
+            或 ``"legacy"``（任何句点都切）。仅 ``split_on_punctuation=True``
+            时生效。
 
     Returns:
         首尾相接的 ``_TextSpan`` 列表；``full_text`` 为空时返回空列表。
@@ -584,19 +593,29 @@ def _split_text_spans(
         if 0 < ce < n:
             cuts.add(ce)
     if split_on_punctuation:
+        smart_period = str(period_split_rule) != "legacy"
         i = 0
         while i < n:
-            if full_text[i] in _SENTENCE_END_CHARS:
+            ch = full_text[i]
+            if ch not in _SENTENCE_END_CHARS:
+                i += 1
+                continue
+            if ch == "." and smart_period:
+                # 句点须先通过智能规则；句末句点的标点串可带闭合引号/括号
+                # （切点落在引号之后，避免把 ``said."`` 切在引号之前）
+                if not _is_sentence_period(full_text, i):
+                    i += 1
+                    continue
+                j = _dot_run_end(full_text, i)
+            else:
                 j = i
                 while j < n and full_text[j] in _SENTENCE_END_CHARS:
                     j += 1
-                while j < n and full_text[j].isspace():
-                    j += 1
-                if j < n:
-                    cuts.add(j)
-                i = j
-            else:
-                i += 1
+            while j < n and full_text[j].isspace():
+                j += 1
+            if j < n:
+                cuts.add(j)
+            i = j
     spans: List[_TextSpan] = []
     prev = 0
     for p in sorted(cuts) + [n]:
@@ -614,6 +633,72 @@ def _split_text_spans(
 #: （含句点——英文句末标点主力，缺失则英文场景标点切分失效）+ 换行符；
 #: 逗号 / 顿号 / 冒号不在内（保留段内，符合"一句话一个分段"）
 _SENTENCE_END_CHARS = set("。！？；.!?;\n")
+
+#: ASCII 句点智能规则下，句末标点串之后允许跟随的闭合引号/括号——切点落在
+#: 它们之后（仅句点路径使用；其余句末标点保持既有切点语义不变）
+_SENTENCE_CLOSERS = set("\"'”’）》」』】〕〉])）")
+
+#: 点前为这些词时，ASCII 句点不视为句末（小写比较；``e.g`` / ``i.e`` 这类
+#: 带内点的写法按去掉首尾点后的整词匹配）。**有限集合**——未收录的缩写仍会
+#: 被切开，需要时用 ``--period-split-rule legacy`` 或 ``--punctuation-split off``。
+_ASCII_ABBREVIATIONS = frozenset(
+    {
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "mt", "no", "fig",
+        "vs", "etc", "co", "ltd", "inc", "dept", "est", "approx", "corp",
+        "e.g", "i.e", "a.m", "p.m", "ph.d", "b.a", "m.a", "u.s", "u.k", "u.n",
+    }
+)
+
+
+def _is_ascii_digit(ch: str) -> bool:
+    return "0" <= ch <= "9"
+
+
+def _is_ascii_letter(ch: str) -> bool:
+    return len(ch) == 1 and ch.isascii() and ch.isalpha()
+
+
+def _dot_run_end(full_text: str, i: int) -> int:
+    """从句点 ``i`` 起，返回「句末标点串 + 闭合引号/括号」之后的下标。"""
+    n = len(full_text)
+    j = i
+    while j < n and full_text[j] in _SENTENCE_END_CHARS:
+        j += 1
+    while j < n and full_text[j] in _SENTENCE_CLOSERS:
+        j += 1
+    return j
+
+
+def _word_before_dot(full_text: str, i: int) -> str:
+    """句点 ``i`` 之前的 ASCII 词（可含内点，如 ``U.S.A`` / ``e.g``），小写。"""
+    s = i
+    while s > 0 and (_is_ascii_letter(full_text[s - 1]) or full_text[s - 1] == "."):
+        s -= 1
+    return full_text[s:i].strip(".").lower()
+
+
+def _is_sentence_period(full_text: str, i: int) -> bool:
+    """ASCII 句点 ``full_text[i]`` 是否视为句末句点（``--period-split-rule smart``）。
+
+    同时满足以下三条才算句末：
+
+    1. 不是小数——点前一点与点后一位都是 ASCII 数字（``3.14`` / ``1.2.3``）；
+    2. 点串（含闭合引号/括号）之后不是 ASCII 字母/数字——点后紧跟字母的
+       ``U.S.A`` / ``www.example.com``、紧跟数字的 ``No.5`` 不算；中文之间
+       无空格的 ``戊.己`` 仍按句末处理（与旧行为一致）；
+    3. 点前的 ASCII 词不在有限缩写表 ``_ASCII_ABBREVIATIONS``（``Mr.`` / ``No.``）。
+    """
+    n = len(full_text)
+    prev = full_text[i - 1] if i > 0 else ""
+    nxt = full_text[i + 1] if i + 1 < n else ""
+    if _is_ascii_digit(prev) and _is_ascii_digit(nxt):
+        return False
+    k = _dot_run_end(full_text, i)
+    if k < n and (_is_ascii_letter(full_text[k]) or _is_ascii_digit(full_text[k])):
+        return False
+    if _word_before_dot(full_text, i) in _ASCII_ABBREVIATIONS:
+        return False
+    return True
 
 
 def _map_items_to_chars(
@@ -830,6 +915,7 @@ def build_segment_response(
     punctuation_split: bool = True,
     segment_split_mode: str = "punctuation",
     coarse_char_spans: Optional[List[Tuple[int, int]]] = None,
+    period_split_rule: str = "smart",
 ) -> dict:
     """构建 segment 模式响应 dict（纯函数，无副作用）。
 
@@ -873,6 +959,9 @@ def build_segment_response(
         **已由优化项升级为主路径依赖**——Layer 1 据此在字符域精确切割粗段
         边界（替代既有 ``_gap_blocked`` 的时间域判定）。None 时 pipeline 用
         ``coarse_text`` 在 ``full_text`` 中游标 ``find`` 兜底。
+    :param period_split_rule: ASCII 句点规则——``smart``（默认：小数、常见缩写、
+        点后紧跟字母的缩略/域名不切，见 ``_is_sentence_period``）或 ``legacy``
+        （任何句点都切，即上一代行为）。仅 ``punctuation_split=True`` 时生效。
     """
     turns = _to_turns(diarization)
     items = [
@@ -891,7 +980,10 @@ def build_segment_response(
     # 末段尾部追加 / tail 排除粗段字符区间」三套补偿逻辑（含遗留 ❷）整体退场。
     coarse_spans = _resolve_coarse_char_spans(coarse, coarse_char_spans, full_text)
     text_spans = _split_text_spans(
-        full_text, coarse_spans, split_on_punctuation=bool(punctuation_split)
+        full_text,
+        coarse_spans,
+        split_on_punctuation=bool(punctuation_split),
+        period_split_rule=period_split_rule,
     )
     if not text_spans and items:
         # full_text 为空却存在对齐 item（理论上不应发生——item 由文本对齐而来）：
@@ -2099,5 +2191,65 @@ def self_test() -> None:
     # 证件号两句各自独立成段（既有实现会把它们并进 30s 粗块且不切分）
     texts20 = [s["text"] for s in segs20]
     assert "五幺七K。" in texts20 and "XQPZW三九。" in texts20
+
+    # ---- 21. ASCII 句点智能规则：小数 / 缩写 / 缩略 / 域名不切 ----------------
+    def _cuts21(text: str, rule: str = "smart") -> List[str]:
+        return [
+            text[s.c_start:s.c_end]
+            for s in _split_text_spans(text, period_split_rule=rule)
+        ]
+
+    # 小数与版本号：点前后都是数字 → 不切（旧规则把 3.14 切成 "3." / "14"）
+    assert _cuts21("金额3.14万元。") == ["金额3.14万元。"]
+    assert _cuts21("版本1.2.3 发布。") == ["版本1.2.3 发布。"]
+    # 常见缩写：点前词在缩写表 → 不切；真正的句末句点照切
+    assert _cuts21("Mr. Smith came. He left.") == ["Mr. Smith came. ", "He left."]
+    assert _cuts21("No. 5 is here. OK.") == ["No. 5 is here. ", "OK."]
+    assert _cuts21("e.g. apples. Done.") == ["e.g. apples. ", "Done."]
+    # 点后紧跟字母的缩略/域名：中间的点不切（U.S.A. 末尾带空格的点仍切）
+    assert _cuts21("U.S.A. Then") == ["U.S.A. ", "Then"]
+    assert _cuts21("www.example.com") == ["www.example.com"]
+    assert _cuts21("看 www.example.com 网站。") == ["看 www.example.com 网站。"]
+    # 句末句点后跟闭合引号：切点落在引号之后（不在引号前断开）
+    assert _cuts21('He said." Then left.') == ['He said." ', "Then left."]
+    # legacy：恢复旧的"见点就切"
+    assert _cuts21("金额3.14万元。", rule="legacy") == ["金额3.", "14万元。"]
+    assert _cuts21("Mr. Smith came. He left.", rule="legacy") == [
+        "Mr. ", "Smith came. ", "He left.",
+    ]
+    # 拼接无损：两种规则下都是全文的原样划分
+    for text21 in (
+        "金额3.14万元。", "版本1.2.3 发布。", "Mr. Smith came. He left.",
+        "No. 5 is here. OK.", "U.S.A. Then", "www.example.com",
+        'He said." Then left.', "e.g. apples. Done.",
+    ):
+        for rule21 in ("smart", "legacy"):
+            assert "".join(_cuts21(text21, rule21)) == text21
+    # 非句末标点（。！？；!?; 换行）的切点语义不受新规则影响
+    for text21 in ("甲。乙", "甲！乙", "甲？乙", "甲；乙", "甲!乙", "甲?乙", "甲;乙", "甲\n乙"):
+        assert len(_cuts21(text21)) == 2 and _cuts21(text21)[0] == text21[:2]
+    # punctuation_split=False 时句点规则被忽略（只按粗段边界切）
+    assert len(_split_text_spans("甲。乙.丙", None, False)) == 1
+    # build_segment_response 透传：含小数的一句话不再被切成两段
+    resp = build_segment_response(
+        align_items=[ali("罚款", 0.0, 0.5), ali("3.14", 0.6, 1.0), ali("万元", 1.1, 1.5)],
+        diarization=[],
+        full_text="罚款3.14万元。",
+        language_name="Chinese",
+        duration=1.5,
+        speaker_attribution="segment",
+    )
+    assert [s["text"] for s in resp["segments"]] == ["罚款3.14万元。"]
+    assert [(s["start"], s["end"]) for s in resp["segments"]] == [(0.0, 1.5)]
+    resp = build_segment_response(
+        align_items=[ali("罚款", 0.0, 0.5), ali("3", 0.6, 0.8), ali("14", 0.9, 1.0), ali("万元", 1.1, 1.5)],
+        diarization=[],
+        full_text="罚款3.14万元。",
+        language_name="Chinese",
+        duration=1.5,
+        speaker_attribution="segment",
+        period_split_rule="legacy",
+    )
+    assert [s["text"] for s in resp["segments"]] == ["罚款3.", "14万元。"]
 
     print("pipeline self_test ok")

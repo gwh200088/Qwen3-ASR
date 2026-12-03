@@ -1,0 +1,68 @@
+# vad-punct 镜像：在已构建的 cu128 系基础镜像（默认 cu128-diarize-tune；可用
+# --build-arg BASE_IMAGE=... 指定为其它含 qwen-asr / python3.10 的 cu128 镜像）之上：
+#   1. 安装 silero-vad（长音频分块的语音停顿边界检测；JIT 模型权重随 wheel 自带、
+#      运行时不联网、仅依赖 torch），并把 torchcodec 降级到 0.9.x——现网基础镜像内
+#      仍是 0.13.0，与 torch 2.9.1 ABI 不匹配，`import torchcodec` 报
+#      "Could not load libtorchcodec"（详见 docs/deployment-guide.md §11 #6）；
+#   2. 全量覆盖 qwen_asr/ 包代码（不重装其它依赖、不重打大镜像）。
+#
+# 本版新增（详见 docs/deployment-guide.md §6.3 / §8.3.3）：
+#   - ASCII 句点智能切分 --period-split-rule {smart,legacy}（缺省 smart）：小数 3.14、
+#     常见缩写 Mr./No.、点后紧跟字母的 U.S.A./域名不再被切碎；segments[] 字段不变；
+#   - silero-vad 停顿分块 --audio-chunk-boundary {vad,energy}（缺省 vad）：180s/1200s
+#     分块切点优先落在目标切点 ±5s 内的语音停顿处，silero-vad 不可用时自动回退能量法；
+#   - 分块文本拼接在英文/中英混排的块边界补一个空格（修复 wordnext / .The 粘连）。
+#
+# 构建上下文（按"仓库根目录"相对路径取文件，两种构建方式布局相同）：
+#   qwen_asr/        必需：全量覆盖进镜像（__pycache__/*.pyc 已被 .dockerignore 排除）
+#   docker/wheels/   可选离线 wheel 目录：存在 *.whl 则 --no-index 离线安装；
+#                    为空（仓库内只有 .gitkeep）则走 pip 源在线安装
+#
+# 联网构建（仓库根目录）：
+#   docker build -f docker/Dockerfile-qwen3-asr-vad-punct \
+#     -t qwen3-asr-offline:cu128-vad-punct .
+#
+# 内网离线构建（免重传基础镜像）：先在联网机下载 wheel——
+#   pip download --no-deps "silero-vad==6.2.3" "torchcodec==0.9.*" -d docker/wheels/ \
+#     --python-version 3.10 --platform manylinux_2_28_x86_64 --only-binary=:all:
+#   （--no-deps：两者依赖的 torch / packaging 镜像内已有，避免把 torch 大包一并下载；
+#    平台须写 manylinux_2_28_x86_64——torchcodec 0.9.1 的 wheel 是该 tag，
+#    写 manylinux2014 会解析不到）
+# 再把 docker/Dockerfile-qwen3-asr-vad-punct、qwen_asr/、docker/wheels/ 按相同目录
+# 结构传到目标机 /data/patch/，在 /data/patch 下执行同一条 docker build。
+ARG BASE_IMAGE=qwen3-asr-offline:cu128-diarize-tune
+FROM ${BASE_IMAGE}
+
+# 依赖：离线 wheel 优先（目录内有 *.whl 即离线安装），否则在线安装。
+# torchcodec 必须与 silero 一起降级：基础镜像内的 0.13.0 在 torch 2.9.1 下无法加载。
+COPY docker/wheels/ /tmp/wheels/
+RUN set -e; \
+    if ls /tmp/wheels/*.whl >/dev/null 2>&1; then \
+        echo "[deps] offline wheels: $(ls /tmp/wheels/*.whl | xargs -n1 basename | tr '\n' ' ')"; \
+        pip3 install --no-index --find-links=/tmp/wheels "silero-vad==6.2.3" "torchcodec==0.9.*"; \
+    else \
+        echo "[deps] online install from pip index"; \
+        pip3 install -U --no-cache-dir "silero-vad==6.2.3" "torchcodec==0.9.*"; \
+    fi; \
+    rm -rf /tmp/wheels
+
+# 全量覆盖：先删旧包代码目录（dist-info 元数据保留，pip 依赖解析不受影响），
+# 再完整复制本地 qwen_asr/
+RUN rm -rf /usr/local/lib/python3.10/dist-packages/qwen_asr
+COPY qwen_asr/ /usr/local/lib/python3.10/dist-packages/qwen_asr/
+
+# 构建期校验：
+# 1. 全量语法编译（防截断文件进镜像；顺带生成 __pycache__ 字节码）
+# 2. pipeline 切分逻辑离线自测（含 ASCII 句点智能规则 smart/legacy 断言组）
+# 3. torchcodec 与 silero-vad 必须能实际加载（二者都是运行时才加载的依赖）
+# 4. 判别本版新增能力：serve.py 暴露 --period-split-rule / --audio-chunk-boundary，
+#    utils.py 含 VAD 边界选择与块边界补空格拼接（缺任一即构建失败）
+RUN set -e; \
+    PKG=/usr/local/lib/python3.10/dist-packages/qwen_asr; \
+    python3 -m compileall -q "$PKG"; \
+    python3 -c "import importlib.util; spec = importlib.util.spec_from_file_location('punct_pipeline', '$PKG/service/pipeline.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.self_test()"; \
+    python3 -c "import torchcodec, silero_vad; silero_vad.load_silero_vad(); print('deps ok: torchcodec', torchcodec.__version__)"; \
+    grep -q 'period-split-rule' "$PKG/cli/serve.py"; \
+    grep -q 'audio-chunk-boundary' "$PKG/cli/serve.py"; \
+    grep -q '_vad_boundary' "$PKG/inference/utils.py"; \
+    grep -q 'join_chunk_texts' "$PKG/inference/utils.py"

@@ -63,8 +63,13 @@ RUN apt remove python3-blinker -y
 # 0.9.x 是 torch 2.9 的官方配对（cu128 构建），配系统 FFmpeg 4.4 可正常加载。
 COPY . /data/shared/Qwen3-ASR
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip3 install -U "/data/shared/Qwen3-ASR[vllm,diarization]" \
+    pip3 install -U "/data/shared/Qwen3-ASR[vllm,diarization,vad]" \
     && pip3 install -U "torchcodec==0.9.*"
+
+# 构建期冒烟：silero-vad（音频分块的语音停顿边界，权重随 wheel 自带、不联网）
+# 与 torchcodec 都必须能实际加载——二者均为运行时才加载的依赖，构建期不校验的话
+# 问题只会在目标机首次请求/冒烟时才暴露
+RUN python3 -c "import torchcodec, silero_vad; silero_vad.load_silero_vad(); print('torchcodec', torchcodec.__version__)"
 
 # 扩展模型（Qwen3-ForcedAligner-0.6B / pyannote community-1 及其子模型）与 ASR 主模型
 # 不打进镜像，统一由运行时挂载 HF_HOME 缓存卷 + 本地模型目录提供，便于离线部署与模型更新：

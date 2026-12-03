@@ -1,4 +1,6 @@
-# 内网增量构建操作手册（diarize-tune 镜像）
+# 内网增量构建操作手册（diarize-tune / vad-punct 镜像）
+
+> §1~§11 讲 **diarize-tune**（纯源码覆盖层）；§12 讲 **vad-punct**（句点智能切分 + silero-vad 分块，**带新依赖 wheel**）。
 
 面向"**内网目标机已有 `qwen3-asr-offline:cu128-align-fallback`，只需把新代码送进去重新构建**"的场景。
 
@@ -371,3 +373,184 @@ tar czf campplus.tar.gz campplus
 - `docker/Dockerfile-qwen3-asr-diarize-tune` — 本手册对应的叠加层 Dockerfile
 
 > 为什么多超参要一次性写入：pyannote 的 `instantiate` 只覆盖 dict 里给出的键，分次调用一旦中途失败会留下"部分生效"的中间态，而日志无法区分实际配置。因此实现上统一走 `apply_clustering_hparams()`；仅传 threshold 时仍沿用既有的 `apply_clustering_threshold`，保证 wespeaker 路径行为零变化。
+
+---
+
+## 12. vad-punct 镜像的内网构建（句点智能切分 + silero-vad 分块）
+
+> 能力说明见 `docs/deployment-guide.md` §2.7；本节只讲内网怎么把它构建出来。
+
+### 12.1 与 diarize-tune 层的差异
+
+| 项 | diarize-tune（§1~§11） | vad-punct（本节） |
+|---|---|---|
+| FROM | `cu128-align-fallback` | `cu128-diarize-tune`（可用 `--build-arg BASE_IMAGE=...` 换成其它含 qwen-asr / python3.10 的 cu128 镜像，例如目标机只有 `cu128-align-fallback` 时直接指定它即可） |
+| 依赖 | 不变 | **新增** `silero-vad==6.2.3`，并把 `torchcodec` 降级到 `0.9.*`（0.13.0 与 torch 2.9.1 ABI 不匹配，见部署手册 §11） |
+| 构建上下文 | `Dockerfile` + `qwen_asr/` | `docker/Dockerfile-qwen3-asr-vad-punct` + `qwen_asr/` + `docker/wheels/`（在线构建时该目录可为空） |
+| 构建 tag | `cu128-diarize-tune` | `cu128-vad-punct` |
+
+**依赖必须来自 wheel 或 pip 源**——这是与前几层"纯源码覆盖、秒级完成、无需网络"最大的不同。内网目标机通常无外网，按 §12.2 先在联网机下载两个 wheel（合计约 13MB）。silero-vad 的 JIT 权重随 wheel 自带，运行时不联网，**不需要额外准备或挂载模型目录**。
+
+### 12.2 步骤一：下载 wheel（联网机）
+
+两个 wheel 必须按镜像内的平台下载（Linux x86_64 / Python 3.10）。本机没有 pip 时，直接借基础镜像里的 pip：
+
+```powershell
+# Windows PowerShell，仓库根目录；Linux/macOS 把 "${PWD}/docker/wheels" 换成 "$PWD/docker/wheels"
+docker run --rm -v "${PWD}/docker/wheels:/wheels" --entrypoint pip3 qwen3-asr-offline:cu128-align-fallback `
+  download --no-deps "silero-vad==6.2.3" "torchcodec==0.9.*" -d /wheels `
+  --python-version 3.10 --platform manylinux_2_28_x86_64 --only-binary=:all:
+```
+
+有 pip 的机器等价命令：
+
+```bash
+pip download --no-deps "silero-vad==6.2.3" "torchcodec==0.9.*" -d docker/wheels/ \
+  --python-version 3.10 --platform manylinux_2_28_x86_64 --only-binary=:all:
+```
+
+预期 `docker/wheels/` 下出现两个文件：
+
+```
+silero_vad-6.2.3-py3-none-any.whl                            11.3 MB
+torchcodec-0.9.1-cp310-cp310-manylinux_2_28_x86_64.whl        2.0 MB
+```
+
+> - `--no-deps`：两者依赖的 `torch` / `packaging` 镜像内已有，不下载 torch 大包；
+> - 平台须写 `manylinux_2_28_x86_64`：torchcodec 0.9.1 的 wheel 是该 tag，写 `manylinux2014` 会解析不到；
+> - 不要在 Windows 上裸跑 `pip download`（不带平台参数会把 torchcodec 下成 Windows 版）。
+
+### 12.3 步骤二：组装补丁包（联网机，仓库根目录）
+
+```powershell
+Remove-Item -Recurse -Force dist\vad-punct-patch -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Path dist\vad-punct-patch\docker\wheels -Force | Out-Null
+Copy-Item docker\Dockerfile-qwen3-asr-vad-punct dist\vad-punct-patch\docker\
+Copy-Item docker\wheels\*.whl dist\vad-punct-patch\docker\wheels\
+Copy-Item qwen_asr dist\vad-punct-patch\qwen_asr -Recurse
+
+# 清理字节码缓存（用 -Filter，原因见 §3.1）
+Get-ChildItem dist\vad-punct-patch -Recurse -Directory -Filter __pycache__ |
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem dist\vad-punct-patch -Recurse -File -Filter *.pyc |
+  Remove-Item -Force -ErrorAction SilentlyContinue
+
+# 【关键】Dockerfile 转 LF（原因见 §3.3）
+$p = "dist\vad-punct-patch\docker\Dockerfile-qwen3-asr-vad-punct"
+[System.IO.File]::WriteAllText($p,
+  ([System.IO.File]::ReadAllText($p) -replace "`r`n", "`n"),
+  [System.Text.UTF8Encoding]::new($false))
+
+tar -czf dist\qwen3-asr-vad-punct-patch.tar.gz -C dist\vad-punct-patch docker qwen_asr
+```
+
+Linux / macOS：
+
+```bash
+rm -rf dist/vad-punct-patch && mkdir -p dist/vad-punct-patch/docker/wheels
+cp docker/Dockerfile-qwen3-asr-vad-punct dist/vad-punct-patch/docker/
+cp docker/wheels/*.whl dist/vad-punct-patch/docker/wheels/
+cp -r qwen_asr dist/vad-punct-patch/
+find dist/vad-punct-patch -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null
+find dist/vad-punct-patch -name '*.pyc' -delete 2>/dev/null
+sed -i 's/\r$//' dist/vad-punct-patch/docker/Dockerfile-qwen3-asr-vad-punct
+tar czf dist/qwen3-asr-vad-punct-patch.tar.gz -C dist/vad-punct-patch docker qwen_asr
+```
+
+产物结构（目录层级必须保持，Dockerfile 按 `docker/wheels/` 相对路径取 wheel）：
+
+```
+dist/vad-punct-patch/
+├── docker/
+│   ├── Dockerfile-qwen3-asr-vad-punct
+│   └── wheels/
+│       ├── silero_vad-6.2.3-py3-none-any.whl
+│       └── torchcodec-0.9.1-cp310-cp310-manylinux_2_28_x86_64.whl
+└── qwen_asr/
+```
+
+打包后约 **13.5 MB**（其中 wheel 约 13.3MB、源码约 0.2MB）。
+
+### 12.4 步骤三：传到内网并构建
+
+```bash
+scp dist/qwen3-asr-vad-punct-patch.tar.gz user@<target>:/data/
+# 目标机
+mkdir -p /data/patch && tar xzf /data/qwen3-asr-vad-punct-patch.tar.gz -C /data/patch
+cd /data/patch && docker build -f docker/Dockerfile-qwen3-asr-vad-punct \
+  -t qwen3-asr-offline:cu128-vad-punct .
+# 目标机只有 cu128-align-fallback 时：
+#   docker build -f docker/Dockerfile-qwen3-asr-vad-punct \
+#     --build-arg BASE_IMAGE=qwen3-asr-offline:cu128-align-fallback \
+#     -t qwen3-asr-offline:cu128-vad-punct .
+```
+
+> **用新 tag，不要覆盖现有 tag**——保留回退点（§12.6）。
+
+构建期校验（Dockerfile 内置，任一不过则构建失败）：
+
+| # | 校验 | 拦截的问题 |
+|---|---|---|
+| 1 | wheel 目录有 `*.whl` 则 `--no-index` 离线安装，否则在线安装 | 离线环境误走 pip 源导致构建失败 |
+| 2 | `compileall` 全量语法编译 | 文件传输截断、编码损坏 |
+| 3 | `pipeline.self_test()` | 分段逻辑回归（含第 21 组句点规则断言） |
+| 4 | `torchcodec` + `silero_vad.load_silero_vad()` 实际加载 | 依赖装了但加载不了（torchcodec 0.13 那类问题） |
+| 5 | `grep` 新参数与 `_vad_boundary` / `join_chunk_texts` | 源码是旧的/漏拷 |
+
+预期构建输出末尾包含：
+
+```
+[deps] offline wheels: silero_vad-6.2.3-py3-none-any.whl torchcodec-0.9.1-...whl
+pipeline self_test ok
+deps ok: torchcodec 0.9.1
+naming to docker.io/library/qwen3-asr-offline:cu128-vad-punct
+```
+
+### 12.5 步骤四：启动与验证
+
+启动命令与 §6.1 相同，只改两处：镜像 tag 换成 `cu128-vad-punct`；新参数
+`--period-split-rule smart` / `--audio-chunk-boundary vad` 均为缺省值，无需显式传。
+
+```bash
+# 1) 镜像内代码为新版（两项均 ≥ 1）且依赖版本正确
+docker run --rm --entrypoint sh qwen3-asr-offline:cu128-vad-punct -c \
+  "grep -c '_is_sentence_period' /usr/local/lib/python3.10/dist-packages/qwen_asr/service/pipeline.py \
+   && grep -c '_vad_boundary' /usr/local/lib/python3.10/dist-packages/qwen_asr/inference/utils.py \
+   && pip3 show silero-vad torchcodec 2>/dev/null | grep -E '^(Name|Version)'"
+# 预期：1 / 1 / silero-vad 6.2.3 / torchcodec 0.9.x
+
+# 2) 启动日志：silero 生效
+docker logs qwen3-asr 2>&1 | grep -E "音频分块边界检测|silero-vad"
+# 预期：音频分块边界检测：silero-vad（语音停顿）
+
+# 3) 请求后：分块边界命中情况
+docker logs qwen3-asr 2>&1 | grep "音频分块"
+# 预期：音频分块 N 块（单块上限 180s）：VAD 停顿边界 a 个，能量法回退 b 个（b 通常为 0）
+```
+
+随后按 `docs/deployment-guide.md` §7.4 做三项切分质量校验；另可用一段含金额/小数的
+执法音频验证句点规则：`罚款3.14万元。` 应保持为一段，不再切成 `罚款3.` / `14万元。`。
+
+### 12.6 回滚
+
+换回上一层的镜像 tag 并重建容器即可（依赖留在镜像层里，不影响旧镜像）：
+
+```bash
+docker rm -f qwen3-asr
+# 用回 cu128-diarize-tune（或 cu128-align-fallback）+ 原启动命令
+```
+
+行为级回退（不换镜像）：`--period-split-rule legacy` 恢复"见点就切"，
+`--audio-chunk-boundary energy` 恢复最低能量分块。
+
+### 12.7 故障排查
+
+| 症状 | 原因 | 解法 |
+|---|---|---|
+| 构建报 `pull access denied for qwen3-asr-offline:cu128-diarize-tune` | 基础镜像不存在 | `docker load` 对应镜像，或 `--build-arg BASE_IMAGE=qwen3-asr-offline:cu128-align-fallback` |
+| 构建报 `Could not find a version that satisfies the requirement silero-vad` | `docker/wheels/` 里没有 wheel 且目标机无外网 | 按 §12.2 下载 wheel 并按 §12.3 目录结构重新打包 |
+| 离线安装报 `No matching distribution found for torchcodec` | wheel 平台 tag 不对（下成了 Windows 版或 manylinux2014） | 用 §12.2 的容器内下载命令重下 |
+| 构建报 `...\r: not found` | Dockerfile 是 CRLF | 按 §3.3 转 LF 后重传 |
+| 启动日志 WARNING `未安装 silero-vad` | 用了旧镜像，或 wheel 安装步骤被跳过 | 执行 §12.5 第 1 步判别；确认构建输出有 `[deps] offline wheels` |
+| 日志 `能量法回退 b 个` 长期 b ≈ 全部块数 | 窗口内无可用停顿，或音频非人声 | 属预期回退；检查音频是否为人声、VAD 是否加载（§12.5 第 2 步） |
+| 构建成功但句点仍被切碎 | 镜像内源码旧或启动参数带了 `--period-split-rule legacy` | §12.5 第 1 步判别；检查启动命令 |

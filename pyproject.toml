@@ -38,6 +38,7 @@ vllm = [
   "vllm==0.14.0",
 ]
 diarization = ["pyannote.audio==4.0.7"]
+vad = ["silero-vad==6.2.3"]
 
 [project.urls]
 Homepage = "https://github.com/Qwen/Qwen3-ASR"

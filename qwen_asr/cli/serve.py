@@ -190,6 +190,21 @@ def build_extension_parser() -> argparse.ArgumentParser:
         "与 --speaker-merge-gap 仅此模式生效）",
     )
     parser.add_argument(
+        "--period-split-rule",
+        choices=["smart", "legacy"],
+        default=None,
+        help="ASCII 句点切分规则（缺省 smart；仅 --punctuation-split on 生效）："
+        "smart（小数 3.14、常见缩写 Mr./No.、点后紧跟字母的 U.S.A./域名不切）/ "
+        "legacy（任何句点都切，上一代行为）",
+    )
+    parser.add_argument(
+        "--audio-chunk-boundary",
+        choices=["vad", "energy"],
+        default=None,
+        help="长音频分块的边界检测（缺省 vad）：vad（silero-vad 在目标切点 ±5s 内找"
+        "语音停顿，silero-vad 不可用时自动回退能量法）/ energy（最低能量点，上一代行为）",
+    )
+    parser.add_argument(
         "--diarization-min-speakers",
         type=int,
         default=None,

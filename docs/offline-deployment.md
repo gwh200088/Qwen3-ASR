@@ -47,7 +47,7 @@ Pipeline.from_pretrained("<本地目录>/pyannote-speaker-diarization-community-
 
 | 产物 | 内容 | 体积 |
 |---|---|---|
-| `qwen3-asr-offline-cu128.tar.gz` | Docker 镜像（功能代码 + 全部 Python 依赖 + ffmpeg） | ~15 GB |
+| `qwen3-asr-offline-cu128.tar.gz` | Docker 镜像（功能代码 + 全部 Python 依赖（含 silero-vad，权重随 wheel）+ ffmpeg） | ~15 GB |
 | `qwen3-asr-models.tar.gz` | 三个模型目录（ASR 4.4G + aligner 1.8G + community-1 33M） | ~6.3 GB |
 
 （模型已存在本地，直接 tar 打包即可；原"HF 缓存预下载"流程整体作废。）
@@ -108,8 +108,13 @@ DO_NOT_TRACK=1          # 禁用其他工具链统计
 
 ```
 vllm 0.14.0 + pyannote.audio 4.0.7 + transformers 4.57.6 + torch 2.9.1+cu128
+  + torchcodec 0.9.x（torch 2.9 官方配对；0.13+ 要求 torch>=2.11）+ silero-vad 6.2.3（音频分块停顿边界，仅依赖 torch）
 → pip 解析安装成功，全功能模块 import 通过（serve / middleware / diarizer / extensions / scheduler）
+→ torchcodec / silero-vad 可实际加载（构建期冒烟 + 容器内实测）
 ```
+
+> silero-vad 的 JIT 模型权重随 wheel 自带，运行时不联网，离线部署**不需要额外准备模型文件**；
+> 未安装或加载失败时分块边界自动回退能量法，服务不中断。
 
 ### pyannote 离线安全性 · 源码级核查结论（本会话实测）
 
@@ -161,13 +166,16 @@ docker build -f docker/Dockerfile-qwen3-asr-cu128 \
 docker run --rm qwen3-asr-offline:cu128 python3 -c "
 import warnings; warnings.filterwarnings('ignore')
 import vllm, pyannote.audio, transformers, torchcodec, torch
+import silero_vad
 from qwen_asr.service.middleware import TranscriptionsMiddleware
+silero_vad.load_silero_vad()
 print('smoke OK:', pyannote.audio.__version__, torchcodec.__version__)
 "
 ```
 
 预期输出包含 `smoke OK: 4.0.7 0.9.x`。
 **torchcodec 必须能 import 成功**：pyannote 虽只打 warning（走内存 waveform，不依赖解码器），但冒烟命令会直接 import torchcodec，版本不匹配时在此硬失败。
+**silero-vad 必须能加载**：音频分块的停顿边界依赖它（不可用时回退能量法，但说明镜像依赖不完整；Dockerfile 已内置同款构建期冒烟）。
 
 ### 3.4 打包模型（本地目录原样打包，无任何下载）
 
@@ -382,6 +390,7 @@ docker exec qwen3-asr python3 /data/shared/Qwen3-ASR/examples/example_segment_ap
 | 构建在 wget CMake 处超时 | `BUNDLE_FLASH_ATTENTION=true` 触发 github 直连 | 离线部署用 `--build-arg BUNDLE_FLASH_ATTENTION=false`（CMake 已条件化跳过） |
 | 启动报 diarizer 加载失败 / 找不到子模型 | models tar 缺 community-1 的 `segmentation/` / `embedding/` / `plda/` 子目录 | §3.4 完整性检查；重新打包（三目录齐全） |
 | 容器内 `import torchcodec` 报 `Could not load libtorchcodec`（含 libavutil.so.57~60 缺失 + core4 `undefined symbol: torch_from_blob`） | torchcodec 与 torch 版本不匹配（0.13+ 要求 torch≥2.11），不是 FFmpeg 缺失 | `pip3 install -U "torchcodec==0.9.*"`；重 build 用 Dockerfile 的 0.9.* pin |
+| 启动日志 WARNING `未安装 silero-vad` / 请求日志 `silero-vad 不可用` | 镜像内缺 silero-vad（基础镜像 `pip3 install [vllm,diarization,vad]` 未带 `vad`，或叠加镜像 wheel 未装上） | 服务仍可用（分块回退能量法）；重建基础镜像时确认 extras 含 `vad`；叠加镜像见 `docs/intranet-incremental-build.md` §12 |
 | 启动报 "无法从 vLLM init_app_state 捕获 engine_client" | 不应出现（已修 P0）；若出现说明镜像内代码版本旧 | §3.1 分支检查（HEAD ≥ `603c8f4`） |
 | segment 请求一直排队不放行 | 显存准入未过 | 查 `/health/detail` 空闲显存；调低 `--gpu-memory-utilization` 或降低并发 |
 | 上传 1h 音频 413 / 中途断开 | 前置代理 body/timeout 限制 | §5.4 nginx 参数 |

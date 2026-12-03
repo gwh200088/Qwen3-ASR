@@ -52,6 +52,7 @@ from ..inference.utils import (
     MAX_ASR_INPUT_SECONDS,
     MAX_FORCE_ALIGN_INPUT_SECONDS,
     SAMPLE_RATE,
+    join_chunk_texts,
     merge_align_results,
     merge_languages,
     normalize_audio_input,
@@ -414,7 +415,12 @@ def _run_asr_align(
         return cancel_event is not None and cancel_event.is_set()
 
     audio_end = len(wav) / float(SAMPLE_RATE)
-    chunks = split_audio_into_chunks(wav, SAMPLE_RATE, MAX_FORCE_ALIGN_INPUT_SECONDS)
+    # 分块边界：默认 silero-vad 语音停顿（不可用时自动回退能量法）；
+    # --audio-chunk-boundary energy 强制最低能量点（上一代行为）
+    use_vad = str(getattr(ext, "audio_chunk_boundary", "vad") or "vad") == "vad"
+    chunks = split_audio_into_chunks(
+        wav, SAMPLE_RATE, MAX_FORCE_ALIGN_INPUT_SECONDS, use_vad=use_vad
+    )
     # 批量提交全部分块生成请求（engine 内部排队调度），再按序收集结果
     futures = []
     for cwav, _offset in chunks:
@@ -437,7 +443,10 @@ def _run_asr_align(
             future.cancel()
         raise
 
-    full_text = "".join(txt for _, txt, _, _ in per_chunk)
+    # 块文本拼接：英文/中英混排的块边界补一个空格（避免 wordnext / .The 粘连）；
+    # chunk_offsets 为各块在 full_text 中的起始字符下标（已计入补入的空格），
+    # 下方 coarse_char_spans 必须用它而不是按块长度裸累加
+    full_text, chunk_offsets = join_chunk_texts(txt for _, txt, _, _ in per_chunk)
     merged_lang = merge_languages([lang for _, _, lang, _ in per_chunk])
 
     def _coarse_interval(cwav: Any, offset: float) -> Tuple[float, float]:
@@ -545,7 +554,7 @@ def _run_asr_align(
                 chunk_idx = i
                 break
         if chunk_idx is not None:
-            char_start = sum(len(per_chunk[j][1]) for j in range(chunk_idx))
+            char_start = chunk_offsets[chunk_idx]
             char_end = char_start + len(per_chunk[chunk_idx][1])
             coarse_char_spans.append((char_start, char_end))
         else:
@@ -877,7 +886,11 @@ class TranscriptionsMiddleware:
             await self._send_error(send, 500, "vLLM engine client 未初始化", "server_error")
             return
         chunks = await asyncio.to_thread(
-            split_audio_into_chunks, wav, SAMPLE_RATE, MAX_ASR_INPUT_SECONDS
+            split_audio_into_chunks,
+            wav,
+            SAMPLE_RATE,
+            MAX_ASR_INPUT_SECONDS,
+            use_vad=str(getattr(ext, "audio_chunk_boundary", "vad") or "vad") == "vad",
         )
         semaphore = asyncio.Semaphore(max(1, int(ext.align_batch_size)))
 
@@ -893,7 +906,7 @@ class TranscriptionsMiddleware:
             lang, txt = parse_asr_output(raw, user_language=force_language)
             langs.append(lang)
             texts.append(txt)
-        text = "".join(texts)
+        text, _ = join_chunk_texts(texts)
         language = merge_languages(langs)
         duration = len(wav) / float(SAMPLE_RATE)
 
@@ -970,6 +983,7 @@ class TranscriptionsMiddleware:
             coarse_chunks=coarse_chunks,
             punctuation_split=bool(ext.punctuation_split),
             segment_split_mode=str(ext.segment_split_mode or "punctuation"),
+            period_split_rule=str(getattr(ext, "period_split_rule", "smart") or "smart"),
             coarse_char_spans=coarse_char_spans,
         )
         await _send_json(send, 200, response)

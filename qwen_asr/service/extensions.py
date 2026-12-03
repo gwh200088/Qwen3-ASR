@@ -76,6 +76,12 @@ class ExtensionState:
             段长兜底，静音间隙与句中说话人变化均不切分）或 hybrid（标点 +
             间隙 + 说话人变化，上一代行为）；仅 punctuation_split=True 生效，
             segment_gap_threshold 与 speaker_merge_gap 仅 hybrid 生效。
+        period_split_rule: ASCII 句点规则——smart（默认：小数、常见缩写、点后
+            紧跟字母的缩略/域名不切）或 legacy（任何句点都切）；仅
+            punctuation_split=True 生效，--punctuation-split off 时被忽略。
+        audio_chunk_boundary: 长音频分块边界检测——vad（默认，silero-vad 在
+            目标切点附近找语音停顿，不可用时自动回退能量法）或 energy（最低
+            能量点，上一代行为）。
         diarization_min_speakers / diarization_max_speakers: 说话人数约束的
             服务级默认（None 不约束）；请求级 min_speakers/max_speakers
             form 参数未传时回退到此默认，透传 pyannote 聚类约束。
@@ -108,6 +114,8 @@ class ExtensionState:
     speaker_merge_gap: float = 2.0
     punctuation_split: bool = True
     segment_split_mode: str = "punctuation"
+    period_split_rule: str = "smart"
+    audio_chunk_boundary: str = "vad"
     diarization_min_speakers: Optional[int] = None
     diarization_max_speakers: Optional[int] = None
     diarization_clustering_threshold: Optional[float] = None
@@ -269,7 +277,8 @@ def load_extensions(
             gpu_reserve_mb / max_audio_seconds / max_audio_bytes /
             segment_gap_threshold / max_segment_seconds / align_batch_size /
             speaker_attribution / speaker_merge_gap / punctuation_split /
-            segment_split_mode / diarization_min_speakers /
+            segment_split_mode / period_split_rule / audio_chunk_boundary /
+            diarization_min_speakers /
             diarization_max_speakers / diarization_clustering_threshold /
             diarizer_embedding / diarizer_embedding_model）。
         model_path: vLLM --model 值，用于加载 Qwen3ASRProcessor（CPU 常驻）。
@@ -374,6 +383,34 @@ def load_extensions(
             "请改为 --punctuation-split on --segment-split-mode hybrid。",
             segment_split_mode,
         )
+
+    # period_split_rule：None = 未显式传入 → 缺省 smart；--punctuation-split off 时
+    # 不参与切分，无论是否显式传入均输出 WARNING（与 segment_split_mode 同语义）
+    period_rule_raw = getattr(ext_args, "period_split_rule", None)
+    period_split_rule = "legacy" if str(period_rule_raw or "smart") == "legacy" else "smart"
+    if not punctuation_split and period_rule_raw is not None:
+        logger.warning(
+            "--punctuation-split off 时不按标点切分，--period-split-rule %s 被忽略。",
+            period_split_rule,
+        )
+
+    # audio_chunk_boundary：None = 未显式传入 → 缺省 vad（silero-vad 不可用时由
+    # split_audio_into_chunks 自动回退能量法并只告警一次）
+    audio_chunk_boundary = str(getattr(ext_args, "audio_chunk_boundary", None) or "vad")
+    if audio_chunk_boundary == "vad":
+        try:
+            import silero_vad  # noqa: F401  # 仅探测可选依赖是否已安装
+
+            logger.info("音频分块边界检测：silero-vad（语音停顿）")
+        except Exception as exc:
+            logger.warning(
+                "未安装 silero-vad（%s: %s），音频分块边界回退为能量法；"
+                "安装后可启用语音停顿边界（pip install silero-vad）。",
+                type(exc).__name__,
+                exc,
+            )
+    else:
+        logger.info("音频分块边界检测：能量法（--audio-chunk-boundary energy）")
 
     # 说话人数约束服务级默认：非法组合启动即失败（fast fail，不区分 diarizer 状态）
     diar_min_raw = getattr(ext_args, "diarization_min_speakers", None)
@@ -504,6 +541,8 @@ def load_extensions(
         speaker_merge_gap=speaker_merge_gap,
         punctuation_split=punctuation_split,
         segment_split_mode=segment_split_mode,
+        period_split_rule=period_split_rule,
+        audio_chunk_boundary=audio_chunk_boundary,
         diarization_min_speakers=diarization_min_speakers,
         diarization_max_speakers=diarization_max_speakers,
         diarization_clustering_threshold=diarization_clustering_threshold,

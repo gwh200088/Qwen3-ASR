@@ -384,7 +384,7 @@ tar czf campplus.tar.gz campplus
 
 | 项 | diarize-tune（§1~§11） | vad-punct（本节） |
 |---|---|---|
-| FROM | `cu128-align-fallback` | `cu128-diarize-tune`（可用 `--build-arg BASE_IMAGE=...` 换成其它含 qwen-asr / python3.10 的 cu128 镜像，例如目标机只有 `cu128-align-fallback` 时直接指定它即可） |
+| FROM | `cu128-align-fallback` | `cu128-align-fallback`（默认基座，现网最普遍的一层；可用 `--build-arg BASE_IMAGE=...` 换成 `cu128-diarize-tune` 等其它含 qwen-asr / python3.10 的 cu128 镜像） |
 | 依赖 | 不变 | **新增** `silero-vad==6.2.3`，并把 `torchcodec` 降级到 `0.9.*`（0.13.0 与 torch 2.9.1 ABI 不匹配，见部署手册 §11） |
 | 构建上下文 | `Dockerfile` + `qwen_asr/` | `docker/Dockerfile-qwen3-asr-vad-punct` + `qwen_asr/` + `docker/wheels/`（在线构建时该目录可为空） |
 | 构建 tag | `cu128-diarize-tune` | `cu128-vad-punct` |
@@ -479,9 +479,10 @@ scp dist/qwen3-asr-vad-punct-patch.tar.gz user@<target>:/data/
 mkdir -p /data/patch && tar xzf /data/qwen3-asr-vad-punct-patch.tar.gz -C /data/patch
 cd /data/patch && docker build -f docker/Dockerfile-qwen3-asr-vad-punct \
   -t qwen3-asr-offline:cu128-vad-punct .
-# 目标机只有 cu128-align-fallback 时：
+# 默认基座是 cu128-align-fallback；需要基于 diarize-tune 时（两者依赖相同，
+# min_cluster_size 等代码由本层 qwen_asr/ 全量覆盖带入，效果等价）：
 #   docker build -f docker/Dockerfile-qwen3-asr-vad-punct \
-#     --build-arg BASE_IMAGE=qwen3-asr-offline:cu128-align-fallback \
+#     --build-arg BASE_IMAGE=qwen3-asr-offline:cu128-diarize-tune \
 #     -t qwen3-asr-offline:cu128-vad-punct .
 ```
 
@@ -547,7 +548,7 @@ docker rm -f qwen3-asr
 
 | 症状 | 原因 | 解法 |
 |---|---|---|
-| 构建报 `pull access denied for qwen3-asr-offline:cu128-diarize-tune` | 基础镜像不存在 | `docker load` 对应镜像，或 `--build-arg BASE_IMAGE=qwen3-asr-offline:cu128-align-fallback` |
+| 构建报 `pull access denied for qwen3-asr-offline:cu128-align-fallback` | 默认基座不存在（未 load） | `docker load < qwen3-asr-offline-cu128-align-fallback.tar.gz`；或 `--build-arg BASE_IMAGE=<目标机已有镜像>` |
 | 构建报 `Could not find a version that satisfies the requirement silero-vad` | `docker/wheels/` 里没有 wheel 且目标机无外网 | 按 §12.2 下载 wheel 并按 §12.3 目录结构重新打包 |
 | 离线安装报 `No matching distribution found for torchcodec` | wheel 平台 tag 不对（下成了 Windows 版或 manylinux2014） | 用 §12.2 的容器内下载命令重下 |
 | 构建报 `...\r: not found` | Dockerfile 是 CRLF | 按 §3.3 转 LF 后重传 |

@@ -1,6 +1,6 @@
 # Qwen3-ASR segment 时间戳 + 说话人识别服务 · 部署操作手册
 
-> 推荐镜像：`qwen3-asr-offline:cu128-vad-punct`（= diarize-tune + **ASCII 句点智能切分** + **silero-vad 停顿分块** + torchcodec 0.9.x 修正，见 §2.7）
+> 推荐镜像：`qwen3-asr-offline:cu128-vad-punct`（在全量源码覆盖的基础上，于 `cu128-align-fallback` 之上叠加 **ASCII 句点智能切分** + **silero-vad 停顿分块** + torchcodec 0.9.x 修正，见 §2.7）
 > 上一代镜像：`qwen3-asr-offline:cu128-align-fallback`（= punct2 + 对齐逐块空 items 兜底 + **文本优先切分解耦**，见 §2.5）；`qwen3-asr-offline:cu128-punct2`（纯标点切分模式 + 说话人调参 + CAM++ 中文声纹，2026-08-24 容器内全量验证通过）；`qwen3-asr-offline:cu128-punct`（标点感知分段 v1）；`qwen3-asr-offline:cu128-hotfix`（基础镜像 + 3 项实机运行时修复）
 > 基础镜像：`qwen3-asr-offline:cu128`（基于 `dev` 分支构建，`BUNDLE_FLASH_ATTENTION=false`）
 >
@@ -35,7 +35,7 @@
 | `qwen3-asr-offline:cu128-punct2` | punct + 纯标点切分模式 + 说话人调参 + CAM++ 中文声纹（Dockerfile-qwen3-asr-punct2，代码全量覆盖，§2.4） | 上一代 |
 | `qwen3-asr-offline:cu128-align-fallback` | punct2 + 对齐逐块空 items 兜底 + **文本优先切分解耦**（Dockerfile-qwen3-asr-align-fallback，代码全量覆盖，§2.5） | 上一代 |
 | `qwen3-asr-offline:cu128-diarize-tune` | align-fallback + `--diarization-min-cluster-size`（Dockerfile-qwen3-asr-diarize-tune，§2.6） | 上一代 |
-| `qwen3-asr-offline:cu128-vad-punct` | diarize-tune + **ASCII 句点智能切分** + **silero-vad 停顿分块** + 块边界补空格 + torchcodec 0.9.x（Dockerfile-qwen3-asr-vad-punct，依赖 + 代码全量覆盖，§2.7） | **生产部署用这个** |
+| `qwen3-asr-offline:cu128-vad-punct` | align-fallback（默认基座）+ **ASCII 句点智能切分** + **silero-vad 停顿分块** + 块边界补空格 + torchcodec 0.9.x（Dockerfile-qwen3-asr-vad-punct，依赖 + 代码全量覆盖，§2.7） | **生产部署用这个** |
 
 ### 2.1 hotfix 镜像包含的修复（2026-08-20 GPU 实机首跑发现）
 
@@ -203,10 +203,14 @@ mock 端到端（驱动真实 _run_asr_align）        13/13 通过，原失败�
 
 ### 2.7 vad-punct 镜像新增能力（分支 feat/vad-chunk-smart-period）
 
-在 diarize-tune 之上再叠加一层（`docker/Dockerfile-qwen3-asr-vad-punct`）。与之前的
-纯代码覆盖不同，**本版新增一个依赖**：`silero-vad==6.2.3`（JIT 模型权重随 wheel 自带，
-运行时不联网，仅依赖镜像内已有的 torch）；同时把 torchcodec 降级到 **0.9.x**（现网基础
-镜像内仍是 0.13.0，与 torch 2.9.1 ABI 不匹配，见 §11 #6）。`segments[]` 字段零变化。
+在 `cu128-align-fallback` 之上再叠加一层（`docker/Dockerfile-qwen3-asr-vad-punct`；默认
+基座用最常见的 align-fallback，也可 `--build-arg BASE_IMAGE=...` 指定 diarize-tune 等
+cu128 镜像）。因为本层**全量覆盖 `qwen_asr/`**，diarize-tune 层的代码能力（如
+`--diarization-min-cluster-size`）随源码一并带入，基础层只负责提供 python3.10 +
+torch/vllm 等依赖。与之前的纯代码覆盖不同，**本版新增一个依赖**：`silero-vad==6.2.3`
+（JIT 模型权重随 wheel 自带，运行时不联网，仅依赖镜像内已有的 torch）；同时把
+torchcodec 降级到 **0.9.x**（现网基础镜像内仍是 0.13.0，与 torch 2.9.1 ABI 不匹配，
+见 §11 #6）。`segments[]` 字段零变化。
 
 **1. ASCII 句点智能切分（`--period-split-rule {smart,legacy}`，缺省 `smart`）**
 

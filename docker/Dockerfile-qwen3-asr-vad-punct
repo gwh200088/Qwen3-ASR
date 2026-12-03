@@ -1,5 +1,6 @@
-# vad-punct 镜像：在已构建的 cu128 系基础镜像（默认 cu128-diarize-tune；可用
-# --build-arg BASE_IMAGE=... 指定为其它含 qwen-asr / python3.10 的 cu128 镜像）之上：
+# vad-punct 镜像：在已构建的 cu128 系基础镜像（默认 cu128-align-fallback——现网/
+# 本机最普遍的那一层；可用 --build-arg BASE_IMAGE=... 指定为其它含 qwen-asr /
+# python3.10 的 cu128 镜像，如 cu128-diarize-tune）之上：
 #   1. 安装 silero-vad（长音频分块的语音停顿边界检测；JIT 模型权重随 wheel 自带、
 #      运行时不联网、仅依赖 torch），并把 torchcodec 降级到 0.9.x——现网基础镜像内
 #      仍是 0.13.0，与 torch 2.9.1 ABI 不匹配，`import torchcodec` 报
@@ -30,7 +31,7 @@
 #    写 manylinux2014 会解析不到）
 # 再把 docker/Dockerfile-qwen3-asr-vad-punct、qwen_asr/、docker/wheels/ 按相同目录
 # 结构传到目标机 /data/patch/，在 /data/patch 下执行同一条 docker build。
-ARG BASE_IMAGE=qwen3-asr-offline:cu128-diarize-tune
+ARG BASE_IMAGE=qwen3-asr-offline:cu128-align-fallback
 FROM ${BASE_IMAGE}
 
 # 依赖：离线 wheel 优先（目录内有 *.whl 即离线安装），否则在线安装。

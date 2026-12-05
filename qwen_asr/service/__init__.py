@@ -38,10 +38,11 @@ from .pipeline import (
     resolve_language_name,
     self_test,
 )
-from .scheduler import GpuScheduler
+from .scheduler import GpuScheduler, SchedulerAdmissionTimeout
 
 __all__ = [
     "GpuScheduler",
+    "SchedulerAdmissionTimeout",
     "DeviceProfile",
     "primary_device",
     "resolve_profile",

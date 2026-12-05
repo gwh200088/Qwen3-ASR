@@ -63,7 +63,7 @@ from ..inference.utils import (
 )
 from .extensions import ExtensionState, budget_devices
 from .pipeline import build_segment_response, language_name_to_code, resolve_language_name
-from .scheduler import estimate_task_need_mb
+from .scheduler import SchedulerAdmissionTimeout, estimate_task_need_mb
 
 __all__ = [
     "TranscriptionsMiddleware",
@@ -75,6 +75,14 @@ __all__ = [
     "gpu_memory_utilization_specified",
     "build_asr_messages",
     "build_asr_prompt",
+    "build_asr_prompt_vllm",
+    "build_asr_prompts",
+    "audio_slot_tokens",
+    "validate_audio_slots",
+    "normalize_audio_payload",
+    "engine_generate",
+    "AsrPromptError",
+    "AsrEngineError",
     "download_audio",
 ]
 
@@ -267,6 +275,14 @@ def gpu_memory_utilization_specified(argv: List[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+class AsrPromptError(RuntimeError):
+    """ASR prompt 不满足 vLLM 原生多模态占位符约定（占位符数量不符）。"""
+
+
+class AsrEngineError(RuntimeError):
+    """vLLM ASR 生成失败（消息含 prompt 模式与排查建议）。"""
+
+
 def build_asr_messages(context: str, audio_payload: Any = "") -> List[Dict[str, Any]]:
     """构造 chat template 消息（system 上下文 + user 音频槽位，audio 占位为空串）。"""
     return [
@@ -275,12 +291,73 @@ def build_asr_messages(context: str, audio_payload: Any = "") -> List[Dict[str, 
     ]
 
 
-def build_asr_prompt(processor: Any, context: str, force_language: Optional[str]) -> str:
-    """复刻 ``Qwen3ASRModel._build_text_prompt``：chat template + 可选强制语言后缀。
+def audio_slot_tokens(processor: Any) -> Tuple[str, str, str]:
+    """返回 ``(audio_token, audio_bos_token, audio_eos_token)``。
 
-    processor 为 CPU 常驻的 Qwen3ASRProcessor；force_language 提供时追加
-    ``language X<asr_text>`` 请求模型输出纯转写文本。
+    优先取 tokenizer 上的特殊 token 属性（vLLM 0.23 的 ``Qwen3ASRProcessor`` 即如此
+    读取），取不到时回退到 Qwen3-ASR 的默认占位符。
     """
+    tokenizer = getattr(processor, "tokenizer", None)
+    audio_token = (
+        getattr(tokenizer, "audio_token", None)
+        or getattr(processor, "audio_token", None)
+        or "<|audio_pad|>"
+    )
+    bos = getattr(tokenizer, "audio_bos_token", None) or "<|audio_start|>"
+    eos = getattr(tokenizer, "audio_eos_token", None) or "<|audio_end|>"
+    return str(audio_token), str(bos), str(eos)
+
+
+def build_asr_prompt_vllm(processor: Any, context: str, force_language: Optional[str]) -> str:
+    """按 vLLM 原生 Qwen3-ASR 约定构造最小 prompt（每段音频恰好一个占位符）。
+
+    vLLM 0.23 的 ``Qwen3ASRMultiModalProcessor`` 用 ``PromptReplacement`` 把 prompt
+    中的 ``audio_token`` 展开为音频特征长度个 token，因此 prompt **必须**恰好包含
+    每段音频一个 ``audio_token``；本模式不依赖仓库 chat template 的具体写法。
+    """
+    audio_token, bos, eos = audio_slot_tokens(processor)
+    text = (
+        "<|im_start|>system\n"
+        + (context or "")
+        + "<|im_end|>\n"
+        + "<|im_start|>user\n"
+        + bos
+        + audio_token
+        + eos
+        + "<|im_end|>\n"
+        + "<|im_start|>assistant\n"
+    )
+    if force_language:
+        text = text + f"language {force_language}{'<asr_text>'}"
+    return text
+
+
+def validate_audio_slots(prompt: str, processor: Any, expected: int = 1) -> None:
+    """校验 prompt 中音频占位符数量（不符即抛 :class:`AsrPromptError`）。"""
+    audio_token, _, _ = audio_slot_tokens(processor)
+    count = prompt.count(audio_token)
+    if count != expected:
+        raise AsrPromptError(
+            f"ASR prompt 中音频占位符 {audio_token!r} 出现 {count} 次（期望 {expected} 次）："
+            "vLLM 原生 Qwen3-ASR 按占位符数量展开音频特征，数量不符会直接失败。"
+            "请改用 --asr-prompt-mode vllm（或 auto 自动回退）。"
+        )
+
+
+def build_asr_prompt(
+    processor: Any,
+    context: str,
+    force_language: Optional[str],
+    mode: str = "repo",
+) -> str:
+    """构造 ASR prompt：``repo``（仓库 chat template）或 ``vllm``（原生最小模板）。
+
+    ``repo`` 复刻 ``Qwen3ASRModel._build_text_prompt``：chat template + 可选强制语言
+    后缀；``vllm`` 见 :func:`build_asr_prompt_vllm`。processor 为 CPU 常驻的
+    Qwen3ASRProcessor；force_language 提供时追加 ``language X<asr_text>``。
+    """
+    if str(mode or "repo").strip().lower() == "vllm":
+        return build_asr_prompt_vllm(processor, context, force_language)
     base = processor.apply_chat_template(
         build_asr_messages(context, ""),
         add_generation_prompt=True,
@@ -289,6 +366,46 @@ def build_asr_prompt(processor: Any, context: str, force_language: Optional[str]
     if force_language:
         base = base + f"language {force_language}{'<asr_text>'}"
     return base
+
+
+def build_asr_prompts(
+    processor: Any,
+    context: str,
+    force_language: Optional[str],
+    mode: str = "auto",
+) -> Tuple[str, Optional[str]]:
+    """返回 ``(主 prompt, 备用 prompt 或 None)``。
+
+    - ``repo``：仅仓库 chat template；
+    - ``vllm``：仅 vLLM 原生最小模板；
+    - ``auto``（缺省）：主用仓库模板，备用为 vLLM 原生模板（失败时重试一次）。
+    """
+    normalized = str(mode or "auto").strip().lower()
+    if normalized == "vllm":
+        return build_asr_prompt_vllm(processor, context, force_language), None
+    primary = build_asr_prompt(processor, context, force_language, mode="repo")
+    if normalized == "repo":
+        return primary, None
+    return primary, build_asr_prompt_vllm(processor, context, force_language)
+
+
+def normalize_audio_payload(wav: Any) -> Any:
+    """规范化为 vLLM 多模态解析器接受的 16k 单声道 float32 一维数组。
+
+    vLLM 0.23 的 ``MultiModalDataParser._parse_audio_data`` 对 ``np.ndarray`` 直接
+    采信（不做重采样），因此这里保证 dtype/维度/非空，避免把形状异常带进引擎。
+    """
+    import numpy as np
+
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.ndim > 1:
+        axis = 0 if arr.shape[0] <= arr.shape[-1] else -1
+        arr = arr.mean(axis=axis).astype(np.float32)
+    if arr.ndim != 1:
+        raise ValueError(f"音频分块须为一维波形，收到 shape={tuple(arr.shape)}")
+    if arr.size == 0:
+        raise ValueError("音频分块为空，无法送入 ASR")
+    return np.ascontiguousarray(arr)
 
 
 # ---------------------------------------------------------------------------
@@ -337,25 +454,16 @@ def decode_audio_bytes(data: bytes):
     return normalize_audio_input((np.asarray(audio), int(sr)))
 
 
-async def engine_generate(ext: ExtensionState, prompt: str, wav: Any) -> str:
-    """经 vLLM engine client 生成一个分块的 ASR 输出（兼容层）。
-
-    - engine_client 由 middleware 请求期从 ``scope["app"].state`` 懒解析并缓存；
-    - ``SamplingParams`` 延迟 import（vllm 顶层 import 在无 vLLM 环境不可用）；
-    - ``max_tokens`` 按设备档位（310P=512 / 910B=4096），避免 prompt+输出超过
-      ``--max-model-len``；
-    - 防御式迭代：优先按异步生成器逐块消费取最后 output；若当前版本返回
-      awaitable（非流式）则直接 await；取 ``outputs[0].text`` 前做空值防御。
-    """
-    from vllm import SamplingParams  # 延迟 import：保持本模块可离线 stub 测试
-
-    sampling_params = SamplingParams(
-        temperature=0.0,
-        max_tokens=int(getattr(ext, "max_asr_tokens", 4096) or 4096),
-    )
+async def _engine_generate_once(
+    ext: ExtensionState,
+    prompt: str,
+    audio: Any,
+    sampling_params: Any,
+) -> str:
+    """单次 vLLM 生成（防御式迭代：异步生成器或 awaitable 皆可）。"""
     request_id = f"qwen-asr-transcription-{uuid.uuid4().hex}"
     generator = ext.engine_client.generate(
-        {"prompt": prompt, "multi_modal_data": {"audio": [wav]}},
+        {"prompt": prompt, "multi_modal_data": {"audio": [audio]}},
         sampling_params,
         request_id=request_id,
     )
@@ -369,6 +477,60 @@ async def engine_generate(ext: ExtensionState, prompt: str, wav: Any) -> str:
     if not outputs:
         return ""
     return getattr(outputs[0], "text", "") or ""
+
+
+async def engine_generate(
+    ext: ExtensionState,
+    prompt: str,
+    wav: Any,
+    alt_prompt: Optional[str] = None,
+) -> str:
+    """经 vLLM engine client 生成一个分块的 ASR 输出（兼容层）。
+
+    - engine_client 由 middleware 请求期从 ``scope["app"].state`` 懒解析并缓存；
+    - ``SamplingParams`` 延迟 import（vllm 顶层 import 在无 vLLM 环境不可用）；
+    - ``max_tokens`` 按设备档位（310P=512 / 910B=4096），避免 prompt+输出超过
+      ``--max-model-len``；
+    - 音频经 :func:`normalize_audio_payload` 规范化为 16k 单声道 float32；
+    - 提交前校验 prompt 的音频占位符数量（vLLM 0.23 原生契约）；
+    - ``alt_prompt`` 提供时（``--asr-prompt-mode auto``）失败后**回退重试一次**；
+    - 失败统一转 :class:`AsrEngineError`（含 prompt 模式与排查建议）。
+    """
+    from vllm import SamplingParams  # 延迟 import：保持本模块可离线 stub 测试
+
+    sampling_params = SamplingParams(
+        temperature=0.0,
+        max_tokens=int(getattr(ext, "max_asr_tokens", 4096) or 4096),
+    )
+    audio = normalize_audio_payload(wav)
+
+    candidates: List[Tuple[str, str]] = [("primary", prompt)]
+    if alt_prompt:
+        candidates.append(("fallback", alt_prompt))
+
+    last_error: Optional[BaseException] = None
+    for index, (label, candidate) in enumerate(candidates):
+        try:
+            validate_audio_slots(candidate, ext.processor, expected=1)
+            return await _engine_generate_once(ext, candidate, audio, sampling_params)
+        except Exception as exc:  # 含 AsrPromptError / vLLM 运行时异常
+            last_error = exc
+            if index + 1 < len(candidates):
+                logger.warning(
+                    "ASR 生成失败（prompt=%s，%s: %s），回退备用 prompt 重试一次",
+                    label,
+                    type(exc).__name__,
+                    exc,
+                )
+                continue
+            raise AsrEngineError(
+                f"vLLM ASR 生成失败（prompt={label}，{type(exc).__name__}: {exc}）。"
+                "排查：1) 占位符/多模态不匹配 → --asr-prompt-mode vllm；"
+                "2) 上下文或输出超限 → --device-profile / --max-asr-tokens / --max-model-len；"
+                "3) 引擎未就绪 → 查看 vLLM 日志。"
+            ) from exc
+    # 理论上不可达（candidates 非空）；保底抛错避免静默返回空文本
+    raise AsrEngineError(f"vLLM ASR 生成失败：{last_error}")
 
 
 # ---------------------------------------------------------------------------
@@ -433,11 +595,18 @@ def _run_asr_align(
         wav, SAMPLE_RATE, align_chunk_seconds, use_vad=use_vad
     )
     # 批量提交全部分块生成请求（engine 内部排队调度），再按序收集结果
+    prompt, alt_prompt = build_asr_prompts(
+        ext.processor,
+        context,
+        force_language,
+        mode=str(getattr(ext, "asr_prompt_mode", "auto") or "auto"),
+    )
     futures = []
     for cwav, _offset in chunks:
-        prompt = build_asr_prompt(ext.processor, context, force_language)
         futures.append(
-            asyncio.run_coroutine_threadsafe(engine_generate(ext, prompt, cwav), loop)
+            asyncio.run_coroutine_threadsafe(
+                engine_generate(ext, prompt, cwav, alt_prompt), loop
+            )
         )
     per_chunk: List[Tuple[Any, str, str, float]] = []
     try:
@@ -903,11 +1072,16 @@ class TranscriptionsMiddleware:
             use_vad=str(getattr(ext, "audio_chunk_boundary", "vad") or "vad") == "vad",
         )
         semaphore = asyncio.Semaphore(max(1, int(ext.align_batch_size)))
+        prompt, alt_prompt = build_asr_prompts(
+            ext.processor,
+            context,
+            force_language,
+            mode=str(getattr(ext, "asr_prompt_mode", "auto") or "auto"),
+        )
 
         async def _one(cwav) -> str:
             async with semaphore:
-                prompt = build_asr_prompt(ext.processor, context, force_language)
-                return await engine_generate(ext, prompt, cwav)
+                return await engine_generate(ext, prompt, cwav, alt_prompt)
 
         raw_outputs = await asyncio.gather(*[_one(cwav) for cwav, _ in chunks])
         langs: List[str] = []
@@ -951,26 +1125,40 @@ class TranscriptionsMiddleware:
             await self._send_error(send, 500, "vLLM engine client 未初始化", "server_error")
             return
 
-        need_mb = estimate_task_need_mb(int(ext.align_batch_size), duration, *budget_devices(ext))
+        need_mb = estimate_task_need_mb(
+            int(ext.align_batch_size),
+            duration,
+            *budget_devices(ext),
+            align_base_mb=int(getattr(ext, "align_mem_base_mb", 512) or 512),
+            align_per_batch_mb=int(getattr(ext, "align_mem_per_batch_mb", 256) or 256),
+            diar_base_mb=int(getattr(ext, "diar_mem_base_mb", 256) or 256),
+            diar_per_sec_mb=float(getattr(ext, "diar_mem_per_sec_mb", 0.0625) or 0.0625),
+        )
         loop = asyncio.get_running_loop()
         # 调度许可：排队等待期间被取消时由 slot 的取消语义清理排队位；
-        # 任务任意阶段异常由 slot 的 try/finally 保证许可必然释放
-        async with ext.scheduler.slot(need_mb):
-            # 任务内阶段并行：diarization 不依赖 ASR/对齐结果，两线程同时执行；
-            # return_exceptions=True 等待双方落定后再抛首个异常，避免孤儿线程
-            try:
-                results = await asyncio.gather(
-                    asyncio.to_thread(
-                        _run_asr_align, ext, wav, context, force_language, loop, cancel_event
-                    ),
-                    asyncio.to_thread(_run_diarize, ext, wav, min_speakers, max_speakers),
-                    return_exceptions=True,
-                )
-            finally:
-                # 归还缓存分配器保留的空闲显存块：必须在 slot 释放前执行
-                # （slot 退出会立即触发队首重准入，晚于此则下一个排队任务
-                # 仍按偏低的空闲显存误判而继续滞留队列）
-                await asyncio.to_thread(_release_device_cache)
+        # 任务任意阶段异常由 slot 的 try/finally 保证许可必然释放；
+        # 排队超时（SchedulerAdmissionTimeout）映射为 503，避免请求永久挂起
+        try:
+            async with ext.scheduler.slot(need_mb):
+                # 任务内阶段并行：diarization 不依赖 ASR/对齐结果，两线程同时执行；
+                # return_exceptions=True 等待双方落定后再抛首个异常，避免孤儿线程
+                try:
+                    results = await asyncio.gather(
+                        asyncio.to_thread(
+                            _run_asr_align, ext, wav, context, force_language, loop, cancel_event
+                        ),
+                        asyncio.to_thread(_run_diarize, ext, wav, min_speakers, max_speakers),
+                        return_exceptions=True,
+                    )
+                finally:
+                    # 归还缓存分配器保留的空闲显存块：必须在 slot 释放前执行
+                    # （slot 退出会立即触发队首重准入，晚于此则下一个排队任务
+                    # 仍按偏低的空闲显存误判而继续滞留队列）
+                    await asyncio.to_thread(_release_device_cache)
+        except SchedulerAdmissionTimeout as exc:
+            logger.warning("segment 请求排队超时，返回 503：%s", exc)
+            await self._send_error(send, 503, str(exc), "service_unavailable")
+            return
         for result in results:
             if isinstance(result, BaseException):
                 raise result

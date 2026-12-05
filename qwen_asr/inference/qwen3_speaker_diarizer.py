@@ -166,8 +166,10 @@ class SpeakerDiarizer:
                 setdefault 设置 HF_TOKEN 环境变量双保险，加载时优先 token= 传参，
                 旧版 pyannote 抛 TypeError 时回退 use_auth_token=。
             device (Optional[str]):
-                推理设备（如 "cuda:1"）。默认 None 不搬移；提供且管线支持 to()
-                时调用 pipeline.to(device)。
+                推理设备（如 ``"npu:0"`` / ``"cpu"``；不要传 ``"auto"``，需先经
+                ``qwen_asr.service.device.normalize_device`` 归一）。默认 None
+                不搬移；提供且管线支持 to() 时调用 pipeline.to(device)，失败抛
+                中文 RuntimeError（提示 CPU 降级）。
             embedding (str):
                 声纹向量化模式：``"wespeaker"``（默认，community-1 管线现状）/
                 ``"campplus"``（加载后组件替换为 CAM++ 中文声纹 + 3.1 式 AHC
@@ -217,11 +219,25 @@ class SpeakerDiarizer:
         if device is not None and hasattr(pipeline, "to"):
             # pyannote 4.x 的 Pipeline.to() 严格要求 torch.device 实例（传 str 抛
             # TypeError）；3.x 则两者皆可。统一转 torch.device 兼容两版。
-            pipeline.to(device if isinstance(device, torch.device) else torch.device(device))
-            if embedder is not None:
-                # 替换组件不在 pipeline.to() 传播字典内（非 BaseInference），
-                # CAM++ 模型搬移由此显式执行
-                embedder.to(device)
+            # 搬移失败（torch_npu 未注册该设备 / pyannote-torchaudio 内部 CUDA 假设 /
+            # 算子不支持）统一转成可操作的中文错误，提示 --diarizer-device cpu 降级。
+            try:
+                target = (
+                    device if isinstance(device, torch.device) else torch.device(str(device))
+                )
+                pipeline.to(target)
+                if embedder is not None:
+                    # 替换组件不在 pipeline.to() 传播字典内（非 BaseInference），
+                    # CAM++ 模型搬移由此显式执行
+                    embedder.to(target)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"说话人识别管线搬移到设备 {device!r} 失败（{type(exc).__name__}: {exc}）。"
+                    "昇腾上常见原因：torch_npu 未注册该设备（需 import torch_npu）、"
+                    "pyannote/torchaudio 内部存在 CUDA 假设、或部分算子不支持。"
+                    "可先用 --diarizer-device cpu 降级验证，并确认容器已挂载 NPU 设备"
+                    "（/dev/davinci* 等）。"
+                ) from exc
 
         diarizer = cls(pipeline=pipeline, device=device)
         if embedder is not None:

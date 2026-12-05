@@ -33,8 +33,9 @@
 """
 
 import logging
+import os
 from dataclasses import dataclass
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 __all__ = [
     "VENDOR_NPU",
@@ -47,6 +48,7 @@ __all__ = [
     "PROFILE_GENERIC",
     "npu_available",
     "cuda_available",
+    "torch_npu_importable",
     "detect_vendor",
     "primary_device",
     "normalize_device",
@@ -55,6 +57,7 @@ __all__ = [
     "mem_get_info",
     "empty_cache",
     "detect_device_profile_name",
+    "detection_report",
     "resolve_profile",
     "profile_by_name",
     "self_test",
@@ -82,10 +85,32 @@ def _torch() -> Optional[Any]:
         return None
 
 
+def torch_npu_importable() -> bool:
+    """``import torch_npu`` 是否成功（注册 ``npu`` device type 与 ``torch.npu``）。
+
+    与 :func:`npu_available` 的区别：后者还要求驱动/设备就绪。serve 阶段可能
+    早于 vLLM 平台插件导入 torch_npu，因此探测前先 best-effort 导入一次。
+    """
+    try:
+        import torch_npu  # noqa: F401  # 仅需注册 device type
+
+        return True
+    except Exception:
+        return False
+
+
 def npu_available() -> bool:
-    """torch_npu 是否可用（``torch.npu.is_available()`` 为真）。"""
+    """torch_npu 是否可用（``torch.npu.is_available()`` 为真）。
+
+    先 best-effort ``import torch_npu``：平台插件尚未加载时 ``torch.npu`` 还不存在，
+    直接判断会把昇腾环境静默识别成 cpu/generic。
+    """
     torch = _torch()
-    npu = getattr(torch, "npu", None) if torch is not None else None
+    if torch is None:
+        return False
+    if getattr(torch, "npu", None) is None:
+        torch_npu_importable()
+    npu = getattr(torch, "npu", None)
     if npu is None:
         return False
     try:
@@ -327,6 +352,29 @@ def detect_device_profile_name() -> str:
     return "generic"
 
 
+def detection_report() -> Dict[str, Any]:
+    """设备探测报告（启动日志与排障用）。
+
+    Returns:
+        含 torch 版本、torch_npu 可导入性、npu/cuda 可用性、厂商、主设备、
+        NPU 设备名、自动档位与 ``ASCEND_VISIBLE_DEVICES`` 的字典。
+    """
+    torch = _torch()
+    torch_npu_ok = torch_npu_importable() if torch is not None else False
+    vendor = detect_vendor()
+    return {
+        "torch": getattr(torch, "__version__", None) if torch is not None else None,
+        "torchNpuImportable": bool(torch_npu_ok),
+        "npuAvailable": npu_available(),
+        "cudaAvailable": cuda_available(),
+        "vendor": vendor,
+        "primaryDevice": primary_device(),
+        "npuDeviceName": _npu_device_name() if vendor == VENDOR_NPU else "",
+        "profile": detect_device_profile_name(),
+        "ascendVisibleDevices": os.environ.get("ASCEND_VISIBLE_DEVICES", ""),
+    }
+
+
 def resolve_profile(spec: Optional[str], device: Optional[str] = None) -> DeviceProfile:
     """解析 ``--device-profile``：``auto`` 按设备名识别，其余按显式档位。"""
     text = str(spec or "auto").strip().lower()
@@ -387,5 +435,22 @@ def self_test() -> None:
     # mem_get_info / empty_cache 在无 torch 环境必须静默返回 None / 不抛异常
     assert mem_get_info("cpu") is None
     empty_cache()
+
+    # 探测报告：无 torch 环境也必须可生成且字段齐全
+    report = detection_report()
+    for key in (
+        "torch",
+        "torchNpuImportable",
+        "npuAvailable",
+        "cudaAvailable",
+        "vendor",
+        "primaryDevice",
+        "npuDeviceName",
+        "profile",
+        "ascendVisibleDevices",
+    ):
+        assert key in report, key
+    assert report["vendor"] in (VENDOR_NPU, VENDOR_CUDA, VENDOR_CPU)
+    assert isinstance(report["torchNpuImportable"], bool)
 
     print("device self_test ok")

@@ -43,6 +43,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from qwen_asr.service.device import (
     DeviceProfile,
+    detection_report,
     primary_device,
     resolve_profile,
 )
@@ -238,7 +239,65 @@ def build_extension_parser() -> argparse.ArgumentParser:
         "--aligner-dtype",
         choices=["auto", "float16", "bfloat16", "float32"],
         default=None,
-        help="对齐器加载 dtype（缺省 auto：310p→float16，910b→bfloat16）",
+        help="对齐器加载 dtype（缺省 auto：310p→float16，910b→bfloat16；cpu 强制 float32）",
+    )
+    parser.add_argument(
+        "--aligner-attn",
+        choices=["auto", "sdpa", "eager"],
+        default=None,
+        help="对齐器注意力实现（缺省 sdpa）：显式指定可避免 checkpoint config 预置 "
+        "flash_attention_2 时在 NPU 上加载/前向失败；auto=交给 config 决定",
+    )
+    parser.add_argument(
+        "--asr-prompt-mode",
+        choices=["auto", "repo", "vllm"],
+        default=None,
+        help="ASR prompt 模式（缺省 auto）：repo=仓库 transformers processor 的 chat "
+        "template；vllm=按 vLLM 原生 Qwen3-ASR 约定只放音频占位符；auto=先用 repo、"
+        "失败回退 vllm（各只重试一次）",
+    )
+    parser.add_argument(
+        "--scheduler-admission-timeout",
+        type=float,
+        default=None,
+        help="segment 任务排队等待显存准入的超时（秒，缺省 600；0 表示不超时）："
+        "超时返回 503，避免请求永久挂起",
+    )
+    parser.add_argument(
+        "--scheduler-recheck-interval",
+        type=float,
+        default=None,
+        help="队列非空时的显存周期重查间隔（秒，缺省 2.0；0 关闭重查）",
+    )
+    parser.add_argument(
+        "--scheduler-unknown-memory-grace",
+        type=int,
+        default=None,
+        help="显存查询连续失败多少次后把该设备降级为仅并发数限制（缺省 3）",
+    )
+    parser.add_argument(
+        "--align-mem-base-mb",
+        type=int,
+        default=None,
+        help="对齐阶段瞬态显存预估的固定工作余量（MB，缺省 512，GPU 经验值）",
+    )
+    parser.add_argument(
+        "--align-mem-per-batch-mb",
+        type=int,
+        default=None,
+        help="对齐阶段每 batch 的瞬态显存增量（MB，缺省 256）",
+    )
+    parser.add_argument(
+        "--diar-mem-base-mb",
+        type=int,
+        default=None,
+        help="说话人识别瞬态显存预估的工作区（MB，缺省 256）",
+    )
+    parser.add_argument(
+        "--diar-mem-per-sec-mb",
+        type=float,
+        default=None,
+        help="说话人识别每秒音频的瞬态显存增量（MB，缺省 0.0625）",
     )
     parser.add_argument(
         "--diarization-min-speakers",
@@ -392,16 +451,24 @@ def _export_extension_config(
     ext_args: argparse.Namespace,
     model_path: str,
     served_model_names: List[str],
+    resolved_profile: str = "",
+    resolved_primary: str = "",
 ) -> None:
     """把扩展参数写入环境变量，供 ``QwenAsrMiddleware.__init__`` 加载扩展。
 
     vLLM 的 ``--middleware`` 只按 import path 实例化类、不接受构造参数；
     环境变量是同一进程内唯一的配置通道。参数均为 JSON 可序列化的标量/列表。
+
+    ``resolved_profile`` / ``resolved_primary`` 是**本阶段**（vLLM 引擎初始化之前）
+    的探测结果，仅供中间件比对与告警：中间件在 ``build_app`` 之后会重新探测，
+    若两者不一致说明平台插件尚未加载，vLLM 参数注入可能用错了档位。
     """
     payload = {
         "ext_args": {key: value for key, value in vars(ext_args).items()},
         "model_path": str(model_path),
         "served_model_names": list(served_model_names or []),
+        "resolved_profile": str(resolved_profile or ""),
+        "resolved_primary": str(resolved_primary or ""),
     }
     os.environ[EXT_CONFIG_ENV] = json.dumps(payload, ensure_ascii=False)
 
@@ -446,6 +513,26 @@ def main(argv: Optional[List[str]] = None) -> None:
     model_path = extract_model_path(rest)
     primary = vllm_primary_device()
     profile = resolve_profile(getattr(ext_args, "device_profile", None), device=primary)
+
+    # 探测可观测性 + 昇腾环境特征与探测结果冲突时的显式告警（本阶段早于 vLLM
+    # 平台插件初始化，探测可能偏保守；中间件会在 build_app 之后重新探测并比对）
+    report = detection_report()
+    logger.info("设备探测（serve 阶段，早于 vLLM 平台初始化）：%s", report)
+    ascend_hint = bool(report.get("torchNpuImportable")) or bool(
+        report.get("ascendVisibleDevices")
+    )
+    if ascend_hint and report.get("vendor") != "npu" and not getattr(ext_args, "device_profile", None):
+        logger.warning(
+            "检测到昇腾环境特征（torch_npu 可导入=%s，ASCEND_VISIBLE_DEVICES=%s）"
+            "但未探测到可用 NPU：本次按 %s 档位注入 vLLM 参数、扩展设备落到 %s。"
+            "请确认容器已挂载 NPU 设备（/dev/davinci* 等），或显式传 "
+            "--device-profile 310p|910b 与 --aligner-device/--diarizer-device。",
+            report.get("torchNpuImportable"),
+            report.get("ascendVisibleDevices"),
+            profile.name,
+            primary,
+        )
+
     rest = maybe_inject_profile_args(rest, profile)
     rest = maybe_inject_gpu_memory_utilization(rest, ext_args, primary=primary)
 
@@ -459,7 +546,13 @@ def main(argv: Optional[List[str]] = None) -> None:
                 "扩展启用但无法确定 ASR 模型路径（--model / 位置参数）；"
                 "请以 qwen-asr-serve <model_path> 方式启动"
             )
-        _export_extension_config(ext_args, model_path, served_model_names)
+        _export_extension_config(
+            ext_args,
+            model_path,
+            served_model_names,
+            resolved_profile=profile.name,
+            resolved_primary=primary,
+        )
         rest = rest + ["--middleware", MIDDLEWARE_TARGET]
         logger.info(
             "扩展注入方式：vLLM --middleware %s（设备档位 %s，主设备 %s）",

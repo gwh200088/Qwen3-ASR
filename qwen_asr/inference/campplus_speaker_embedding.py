@@ -484,13 +484,17 @@ class CampplusSpeakerEmbedding:
     用法（serve 侧 ``--diarizer-embedding campplus`` 路径）::
 
         embedder = CampplusSpeakerEmbedding.from_pretrained(model_dir)
-        embedder.to("auto")  # 昇腾上可显式写 "npu:0"
+        embedder.to("npu:0")   # 或 "cpu"；不要传 "auto"（会抛 ValueError）
         embeddings = embedder(waveforms)  # [B, 1, T] -> np.ndarray [B, 192]
 
     pyannote SpeakerDiarization 前向调用面（``PyannoteAudioPretrainedSpeaker
     Embedding`` 对齐）：``__call__(waveforms, masks=...)`` 返回 ``np.ndarray``；
     ``sample_rate`` / ``dimension`` / ``metric`` / ``min_num_samples`` 属性在
     管线构造与前向中被读取。
+
+    设备策略：模型可搬 NPU/CPU，但 **Kaldi fbank 特征默认固定在 CPU** 计算
+    （``feature_device="cpu"``）——torchaudio 的 kaldi 路径在昇腾上的可用性与
+    精度未验证，且特征提取是轻量 CPU 计算；算完后搬到模型设备再前向。
 
     Attributes:
         model: vendor 的 ``CAMPPlus`` 模块（eval 模式，fp32）。
@@ -510,6 +514,7 @@ class CampplusSpeakerEmbedding:
         feat_dim: int = 80,
         embedding_size: int = 192,
         sample_rate: int = 16000,
+        feature_device: str = "cpu",
     ):
         self.model = model
         self.model.eval()
@@ -517,6 +522,7 @@ class CampplusSpeakerEmbedding:
         self.embedding_size = int(embedding_size)
         self.sample_rate = int(sample_rate)
         self._device = torch.device("cpu")
+        self._feature_device = torch.device(str(feature_device))
 
     # -- pyannote 组件接口 ---------------------------------------------------
 
@@ -539,9 +545,27 @@ class CampplusSpeakerEmbedding:
     def device(self) -> torch.device:
         return self._device
 
+    @property
+    def feature_device(self) -> torch.device:
+        """Kaldi fbank 特征提取设备（默认 CPU，见类文档「设备策略」）。"""
+        return self._feature_device
+
     def to(self, device: Union[str, torch.device]) -> "CampplusSpeakerEmbedding":
-        self.model.to(device)
-        self._device = torch.device(device)
+        """把 CAM++ 模型搬到目标设备（特征提取设备不变，仍为 ``feature_device``）。"""
+        if isinstance(device, str) and device.strip().lower() in ("", "auto"):
+            raise ValueError(
+                f"不支持的设备参数 {device!r}：CAM++ 需要明确设备（'cpu' / 'npu:0' / 'cuda:0'）。"
+                "请传 --diarizer-device cpu 或 npu:0（'auto' 需先经 "
+                "qwen_asr.service.device.normalize_device 归一）"
+            )
+        try:
+            target = device if isinstance(device, torch.device) else torch.device(str(device))
+        except (TypeError, RuntimeError) as exc:
+            raise ValueError(
+                f"非法设备参数 {device!r}: {exc}；可选 'cpu' / 'npu:0' / 'cuda:0'"
+            ) from exc
+        self.model.to(target)
+        self._device = target
         return self
 
     def eval(self) -> "CampplusSpeakerEmbedding":
@@ -648,20 +672,24 @@ class CampplusSpeakerEmbedding:
     def _fbank(self, waveform: torch.Tensor) -> torch.Tensor:
         """Kaldi fbank（80 mel）+ CMVN mean-only，对齐 3D-Speaker 推理配方。
 
+        特征在 ``feature_device``（默认 CPU）上计算后搬到模型设备：torchaudio 的
+        kaldi 路径在昇腾上的可用性/精度未验证，且特征提取属轻量 CPU 计算。
+
         Args:
             waveform: ``[T]`` float32 波形（[-1, 1]，服务侧已 16k 单声道归一化）。
 
         Returns:
-            ``[T', feat_dim]`` 特征矩阵（逐 utterance 减均值）。
+            ``[T', feat_dim]`` 特征矩阵（逐 utterance 减均值，位于模型设备）。
         """
         # Kaldi fbank 期望 int16 动态范围：× (1 << 15)（3D-Speaker Fbank 配方）
-        scaled = waveform.float().to(self._device) * (1 << 15)
+        scaled = waveform.detach().float().to(self._feature_device) * (1 << 15)
         mat = ta_kaldi.fbank(
             scaled.unsqueeze(0),
             num_mel_bins=self.feat_dim,
             sample_frequency=self.sample_rate,
         )
-        return mat - mat.mean(dim=0, keepdim=True)
+        mat = mat - mat.mean(dim=0, keepdim=True)
+        return mat.to(self._device)
 
     def __call__(
         self,

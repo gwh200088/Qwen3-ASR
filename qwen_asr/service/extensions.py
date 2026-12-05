@@ -107,6 +107,13 @@ class ExtensionState:
             必填；wespeaker 模式下传入被忽略并告警）。
         max_audio_seconds / max_audio_bytes: 音频时长（秒）与体积（字节）上限。
         align_batch_size: 对齐批大小（亦是标准模式 ASR 并发信号量上限）。
+        aligner_attn: 对齐器注意力实现（sdpa 默认 / eager / auto=交给 config）。
+        asr_prompt_mode: ASR prompt 模式（auto / repo / vllm，见 middleware）。
+        scheduler_admission_timeout / scheduler_recheck_interval /
+            scheduler_unknown_memory_grace: 调度器排队超时（秒）、周期重查间隔
+            （秒）与未知显存降级阈值（连续失败次数）。
+        align_mem_base_mb / align_mem_per_batch_mb / diar_mem_base_mb /
+            diar_mem_per_sec_mb: 瞬态显存预估标定覆盖（缺省为 GPU 经验值）。
         served_model_names: 已加载模型名列表；空列表表示不做 model 名校验。
         vllm_primary_device: vLLM 主设备约定（运行时探测：npu:0 / cuda:0 / cpu）。
         engine_client: vLLM 引擎客户端（serve 钩子从 build_app 提取后注入）。
@@ -125,8 +132,17 @@ class ExtensionState:
     align_chunk_seconds: int = 180
     max_asr_tokens: int = 4096
     aligner_dtype: str = "auto"
+    aligner_attn: str = "sdpa"
+    asr_prompt_mode: str = "auto"
     max_model_len: int = 8192
     max_num_batched_tokens: int = 8192
+    scheduler_admission_timeout: float = 600.0
+    scheduler_recheck_interval: float = 2.0
+    scheduler_unknown_memory_grace: int = 3
+    align_mem_base_mb: int = 512
+    align_mem_per_batch_mb: int = 256
+    diar_mem_base_mb: int = 256
+    diar_mem_per_sec_mb: float = 0.0625
     segment_gap_threshold: float = 2.0
     max_segment_seconds: float = 30.0
     speaker_attribution: str = "word"
@@ -225,17 +241,27 @@ def _move_to_device(model: Any, device: str) -> None:
         to_fn(device)
 
 
-def _load_aligner(name: str, device: str, dtype: str = "auto") -> Any:
-    """加载强制对齐模型：优先 device_map + 指定 dtype，失败回退默认加载后手动搬移。
+def _load_aligner(name: str, device: str, dtype: str = "auto", attn: str = "sdpa") -> Any:
+    """加载强制对齐模型（device_map 优先，失败回退手动搬移；两条路径都保留 dtype/attn）。
 
-    dtype 由设备档位决定（310P 必须 ``float16``，910B 用 ``bfloat16``）：
-    ``auto`` 时按历史行为尝试 bfloat16；显式 dtype 加载失败时回退默认加载，
-    保证启动成功率并把实际 dtype 打进日志。
+    - ``attn``：显式注意力实现（``sdpa`` / ``eager`` / ``auto``）。默认 ``sdpa``，
+      避免 checkpoint config 预置 ``flash_attention_2`` 时在 NPU 上加载/前向直接失败；
+    - ``dtype``：由设备档位决定（310P 必须 ``float16``、910B ``bfloat16``）；
+      **cpu 设备强制 ``float32``**（bf16/fp16 在 CPU 上不稳且无收益）；
+    - 回退路径（``device_map="npu:N"`` 不被 accelerate/torch_npu 接受时）保留
+      ``dtype`` 与 ``attn_implementation``，不再退化成 fp32；
+    - 加载后打印实测 device/dtype（``next(model.parameters())``），便于真机核对。
     """
     from ..inference.qwen3_forced_aligner import Qwen3ForcedAligner
 
     dtype_name = str(dtype or "auto").strip().lower()
-    dtype_kwargs: Dict[str, Any] = {}
+    attn_name = str(attn or "sdpa").strip().lower()
+    if attn_name not in ("auto", "sdpa", "eager"):
+        raise ValueError(
+            f"未知的对齐器注意力实现: {attn!r}；可选 auto / sdpa / eager"
+        )
+
+    load_kwargs: Dict[str, Any] = {}
     torch = None
     try:
         import torch as _torch
@@ -243,29 +269,73 @@ def _load_aligner(name: str, device: str, dtype: str = "auto") -> Any:
         torch = _torch
     except Exception:  # pragma: no cover - torch 缺失时交由上层报错
         torch = None
-    if torch is not None and dtype_name != "auto":
+
+    if dtype_name == "auto":
+        dtype_name = "bfloat16"  # 历史行为：auto 时尝试 bfloat16
+    if str(device).strip().lower() == "cpu" and dtype_name in ("bfloat16", "float16"):
+        logger.warning(
+            "对齐器设备为 cpu：dtype %s 改为 float32（CPU 上 bf16/fp16 不稳且无收益）",
+            dtype_name,
+        )
+        dtype_name = "float32"
+    if torch is not None:
         torch_dtype = getattr(torch, dtype_name, None)
         if torch_dtype is None:
             raise ValueError(
                 f"未知的对齐器 dtype: {dtype!r}；可选 auto / float16 / bfloat16 / float32"
             )
-        dtype_kwargs["dtype"] = torch_dtype
-    elif torch is not None:
-        dtype_kwargs["dtype"] = torch.bfloat16
-        dtype_name = "bfloat16"
+        load_kwargs["dtype"] = torch_dtype
+    if attn_name != "auto":
+        load_kwargs["attn_implementation"] = attn_name
+
     try:
-        return Qwen3ForcedAligner.from_pretrained(name, device_map=device, **dtype_kwargs)
+        aligner = Qwen3ForcedAligner.from_pretrained(name, device_map=device, **load_kwargs)
+        load_path = "device_map"
     except Exception as first_error:
         logger.warning(
-            "对齐模型按 device_map=%s + dtype=%s 加载失败（%s），回退默认加载后手动搬移到 %s",
+            "对齐模型按 device_map=%s + dtype=%s + attn=%s 加载失败（%s），"
+            "回退默认加载后手动搬移到 %s（保留 dtype/attn）",
             device,
             dtype_name,
+            attn_name,
             first_error,
             device,
         )
-        aligner = Qwen3ForcedAligner.from_pretrained(name)
+        aligner = Qwen3ForcedAligner.from_pretrained(name, **load_kwargs)
         _move_to_device(aligner.model, device)
-        return aligner
+        load_path = "manual_to"
+
+    _log_aligner_runtime(aligner, name, device, dtype_name, attn_name, load_path)
+    return aligner
+
+
+def _log_aligner_runtime(
+    aligner: Any,
+    name: str,
+    device: str,
+    dtype_name: str,
+    attn_name: str,
+    load_path: str,
+) -> None:
+    """打印对齐器实测 device/dtype（真机核对用；取不到参数时记 unknown）。"""
+    real_device: Any = "unknown"
+    real_dtype: Any = "unknown"
+    try:
+        param = next(aligner.model.parameters())
+        real_device = param.device
+        real_dtype = param.dtype
+    except Exception:  # pragma: no cover - 极端情况下模型无参数
+        pass
+    logger.info(
+        "对齐器就绪: %s（加载路径 %s；请求 device=%s dtype=%s attn=%s；实测 device=%s dtype=%s）",
+        name,
+        load_path,
+        device,
+        dtype_name,
+        attn_name,
+        real_device,
+        real_dtype,
+    )
 
 
 def _load_diarizer(
@@ -339,10 +409,32 @@ def load_extensions(
     processor = Qwen3ASRProcessor.from_pretrained(model_path, fix_mistral_regex=True)
 
     # ---- 设备档位与运行时预算（310P/910B/generic）--------------------------
+    explicit_profile = str(getattr(ext_args, "device_profile", "") or "").strip()
     profile: DeviceProfile = resolve_profile(
-        getattr(ext_args, "device_profile", None),
+        explicit_profile or None,
         device=primary_device(),
     )
+    # serve 阶段（vLLM 引擎初始化之前）解析的档位/主设备经 env 传入；此处已处于
+    # build_app 之后、平台插件必然已加载，运行时探测更可信——不一致只告警不覆盖
+    resolved_profile_arg = str(getattr(ext_args, "resolved_profile", "") or "").strip().lower()
+    resolved_primary_arg = str(getattr(ext_args, "resolved_primary", "") or "").strip()
+    if resolved_profile_arg and resolved_profile_arg != profile.name and not explicit_profile:
+        logger.warning(
+            "serve 阶段解析的设备档位为 %s，但扩展加载时探测为 %s：vLLM 参数"
+            "（--dtype / --max-model-len 等）可能按旧档位注入；建议显式传 "
+            "--device-profile 310p|910b 固定档位。",
+            resolved_profile_arg,
+            profile.name,
+        )
+    if resolved_primary_arg and normalize_device(resolved_primary_arg) != normalize_device(
+        primary_device()
+    ):
+        logger.warning(
+            "serve 阶段解析的主设备为 %s，但扩展加载时探测为 %s：扩展按当前探测结果"
+            "执行；建议显式传 --aligner-device / --diarizer-device 固定设备。",
+            resolved_primary_arg,
+            primary_device(),
+        )
 
     def _positive_int_arg(name: str, fallback: int) -> int:
         raw = getattr(ext_args, name, None)
@@ -362,6 +454,34 @@ def load_extensions(
     aligner_dtype = str(getattr(ext_args, "aligner_dtype", "auto") or "auto").strip().lower()
     if aligner_dtype == "auto":
         aligner_dtype = profile.aligner_dtype
+    aligner_attn = str(getattr(ext_args, "aligner_attn", "sdpa") or "sdpa").strip().lower()
+    if aligner_attn not in ("auto", "sdpa", "eager"):
+        raise ValueError(
+            f"未知的对齐器注意力实现: {aligner_attn!r}；可选 auto / sdpa / eager"
+        )
+    asr_prompt_mode = str(getattr(ext_args, "asr_prompt_mode", "auto") or "auto").strip().lower()
+    if asr_prompt_mode not in ("auto", "repo", "vllm"):
+        raise ValueError(
+            f"未知的 ASR prompt 模式: {asr_prompt_mode!r}；可选 auto / repo / vllm"
+        )
+
+    def _num_arg(name: str, default: float) -> float:
+        """解析可为零的数值参数（0 合法：超时 0 = 不超时、重查 0 = 关闭重查）。"""
+        raw = getattr(ext_args, name, None)
+        if raw in (None, ""):
+            return float(default)
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"--{name} 须为数值，收到: {raw!r}") from None
+
+    scheduler_admission_timeout = _num_arg("scheduler_admission_timeout", 600.0)
+    scheduler_recheck_interval = _num_arg("scheduler_recheck_interval", 2.0)
+    scheduler_unknown_memory_grace = int(_num_arg("scheduler_unknown_memory_grace", 3))
+    align_mem_base_mb = int(_num_arg("align_mem_base_mb", 512))
+    align_mem_per_batch_mb = int(_num_arg("align_mem_per_batch_mb", 256))
+    diar_mem_base_mb = int(_num_arg("diar_mem_base_mb", 256))
+    diar_mem_per_sec_mb = _num_arg("diar_mem_per_sec_mb", 0.0625)
     logger.info(
         "设备档位 %s：分块 ASR %ss / 对齐 %ss，max_asr_tokens=%d，aligner_dtype=%s，"
         "max_model_len=%d，max_num_batched_tokens=%d（设备 %s）",
@@ -390,12 +510,15 @@ def load_extensions(
     aligner = None
     if aligner_name:
         logger.info(
-            "加载强制对齐扩展: %s -> %s（dtype=%s）",
+            "加载强制对齐扩展: %s -> %s（dtype=%s，attn=%s）",
             aligner_name,
             aligner_device,
             aligner_dtype,
+            aligner_attn,
         )
-        aligner = _load_aligner(aligner_name, aligner_device, dtype=aligner_dtype)
+        aligner = _load_aligner(
+            aligner_name, aligner_device, dtype=aligner_dtype, attn=aligner_attn
+        )
     else:
         logger.info("对齐扩展已显式禁用（--forced-aligner 空串），不加载")
 
@@ -589,6 +712,9 @@ def load_extensions(
         max_concurrent_tasks=int(getattr(ext_args, "max_concurrent_tasks", 2) or 2),
         gpu_reserve_mb=int(getattr(ext_args, "gpu_reserve_mb", 1024) or 1024),
         devices=_device_roles(vllm_primary, aligner, aligner_device, diarizer, diarizer_device),
+        admission_timeout_sec=scheduler_admission_timeout,
+        recheck_interval_sec=scheduler_recheck_interval,
+        unknown_memory_grace=scheduler_unknown_memory_grace,
     )
 
     align_batch = int(getattr(ext_args, "align_batch_size", 4) or 4)
@@ -601,7 +727,16 @@ def load_extensions(
     if aligner is not None or diarizer is not None:
         budget_aligner = aligner_device if aligner is not None else "cpu"
         budget_diarizer = diarizer_device if diarizer is not None else "cpu"
-        min_need = estimate_task_need_mb(align_batch, 30, budget_aligner, budget_diarizer)
+        min_need = estimate_task_need_mb(
+            align_batch,
+            30,
+            budget_aligner,
+            budget_diarizer,
+            align_base_mb=align_mem_base_mb,
+            align_per_batch_mb=align_mem_per_batch_mb,
+            diar_base_mb=diar_mem_base_mb,
+            diar_per_sec_mb=diar_mem_per_sec_mb,
+        )
         logger.info("执行设备显存启动校验（按设备最小瞬态需求 %s）", min_need)
         scheduler.start_up_validate(min_need)
 
@@ -617,8 +752,17 @@ def load_extensions(
         align_chunk_seconds=align_chunk_seconds,
         max_asr_tokens=max_asr_tokens,
         aligner_dtype=aligner_dtype,
+        aligner_attn=aligner_attn,
+        asr_prompt_mode=asr_prompt_mode,
         max_model_len=profile.max_model_len,
         max_num_batched_tokens=profile.max_num_batched_tokens,
+        scheduler_admission_timeout=scheduler_admission_timeout,
+        scheduler_recheck_interval=scheduler_recheck_interval,
+        scheduler_unknown_memory_grace=scheduler_unknown_memory_grace,
+        align_mem_base_mb=align_mem_base_mb,
+        align_mem_per_batch_mb=align_mem_per_batch_mb,
+        diar_mem_base_mb=diar_mem_base_mb,
+        diar_mem_per_sec_mb=diar_mem_per_sec_mb,
         segment_gap_threshold=float(getattr(ext_args, "segment_gap_threshold", 2.0) or 2.0),
         max_segment_seconds=float(getattr(ext_args, "max_segment_seconds", 30.0) or 30.0),
         speaker_attribution=str(getattr(ext_args, "speaker_attribution", "word") or "word"),

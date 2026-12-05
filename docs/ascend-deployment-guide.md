@@ -138,11 +138,18 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 | `--asr-chunk-seconds` | 档位值（120/180） | ASR 单块输入上限；310P 必须 ≤120s（4096 上下文） |
 | `--align-chunk-seconds` | 档位值 | 对齐单块上限，硬上限 180s |
 | `--max-asr-tokens` | 档位值（512/4096） | `SamplingParams.max_tokens`，必须给 prompt 留足上下文 |
-| `--aligner-dtype` | `auto` | 310P→float16，910B→bfloat16 |
+| `--aligner-dtype` | `auto` | 310P→float16，910B→bfloat16；**设备为 cpu 时强制 float32** |
+| `--aligner-attn` | `sdpa` | 对齐器注意力实现（`sdpa`/`eager`/`auto`）。显式指定可避免 checkpoint config 预置 `flash_attention_2` 时在 NPU 上直接失败 |
+| `--asr-prompt-mode` | `auto` | ASR prompt：`repo`（仓库 chat template）/ `vllm`（vLLM 原生最小模板，每段音频恰好一个音频占位符）/ `auto`（先 repo，失败回退 vllm 重试一次） |
+| `--scheduler-admission-timeout` | `600` | segment 排队等待显存准入的超时（秒，0=不超时）；超时返回 **503**，不再永久挂起 |
+| `--scheduler-recheck-interval` | `2.0` | 队列非空时的显存周期重查间隔（秒，0=关闭）；保证外部释放显存后自动放行 |
+| `--scheduler-unknown-memory-grace` | `3` | 显存查询连续失败多少次后把该设备降级为"仅并发数限制"（只告警一次，查询恢复后自动重新纳管） |
+| `--align-mem-base-mb` / `--align-mem-per-batch-mb` | `512` / `256` | 对齐阶段瞬态显存预估标定（缺省为 GPU 经验值，昇腾实测后可覆盖） |
+| `--diar-mem-base-mb` / `--diar-mem-per-sec-mb` | `256` / `0.0625` | 说话人识别瞬态显存预估标定 |
 | `--audio-chunk-boundary` | `vad` | 分块边界：silero 语音停顿 / `energy` 旧能量法 |
 | `--period-split-rule` | `smart` | ASCII 句点规则（小数/缩写/域名不切） |
 | `--segment-split-mode` | `punctuation` | 标点优先；`hybrid` 加间隙/说话人变化 |
-| `--aligner-device` / `--diarizer-device` | 跟随主设备 | 可设 `npu:1` / `cpu` |
+| `--aligner-device` / `--diarizer-device` | 跟随主设备 | 可设 `npu:1` / `cpu`（不要传 `auto`） |
 | `--api-server-count` | 1 | >1 会被拒绝（每进程重复加载扩展，显存翻倍） |
 
 ---
@@ -224,6 +231,33 @@ curl -s -X POST http://127.0.0.1:8000/v1/audio/transcriptions \
 
 **待真机验证**：算子覆盖（pyannote/CAM++）、单 die 容量、RTF、图模式稳定性。
 
+### 6.1 适配加固后的必测项（真机）
+
+本轮加固后，以下几项**只能**在真机确认（静态阶段已验证逻辑与参数传递）：
+
+| # | 必测项 | 期望 | 不通过时的处置 |
+|---|---|---|---|
+| 1 | ASR prompt 契约 | `auto` 模式下 repo 模板直接成功；若日志出现 `ASR 生成失败（prompt=primary…）回退备用 prompt` 并随后成功，说明必须用 `--asr-prompt-mode vllm` | 固定 `--asr-prompt-mode vllm`；仍失败则核对 vLLM 0.23 `Qwen3ASRMultiModalProcessor` 的占位符要求 |
+| 2 | 对齐器加载路径 | 日志 `对齐器就绪: …（加载路径 device_map；实测 device=npu:0 dtype=torch.float16）` | 出现 `加载路径 manual_to` 说明 `device_map="npu:0"` 不被 accelerate/torch_npu 接受（已保留 dtype/attn，可用）；仍失败用 `--aligner-device cpu` |
+| 3 | 对齐器注意力 | 无 `flash_attention_2` 相关报错 | 显式 `--aligner-attn eager` |
+| 4 | 说话人识别上卡 | `pipeline.to(npu:0)` 成功且结果与 CPU 一致 | 报错会给出中文提示（含 `--diarizer-device cpu` 降级建议）；先 CPU 跑通再上卡 |
+| 5 | CAM++（若启用） | 特征在 CPU 计算、模型在 NPU 前向，结果与全 CPU 一致 | 保持 `--diarizer-embedding wespeaker` 或 `--diarizer-device cpu` |
+| 6 | 调度准入 | `/health/detail` 的 `degradedDevices` 为空；并发压测无 503 | 出现降级说明 `torch.npu.mem_get_info` 不可用或 free 语义异常 → 用 `--align-mem-*`/`--diar-mem-*` 标定或扩展放 CPU；出现 503 按 §7 处理 |
+| 7 | 档位一致性 | 启动日志无 `serve 阶段解析的设备档位为 … 但扩展加载时探测为 …` 告警 | 显式传 `--device-profile 310p|910b` 与 `--aligner-device/--diarizer-device` |
+| 8 | fp16 精度 | 310P 上对齐时间戳与 fp32（`--aligner-dtype float32`）差异可接受 | 差异过大时对齐器改 `--aligner-dtype float32`（显存增加）或放 CPU |
+
+### 6.2 降级路径（按代价从低到高）
+
+| 场景 | 降级手段 | 影响 |
+|---|---|---|
+| ASR prompt 不匹配 | `--asr-prompt-mode vllm`（或保持 `auto` 自动回退） | 仅 prompt 模板变化，输出语义不变 |
+| 显存准入异常 | 调度器自动降级（`degradedDevices` 可见）+ `--scheduler-admission-timeout` 兜底 503 | 失去显存准入保护，仅并发上限 |
+| 对齐器/说话人算子不支持 | `--aligner-device cpu` / `--diarizer-device cpu` | 速度下降，显存压力消失；结果不变 |
+| 对齐器 attn 不支持 | `--aligner-attn eager` | 略慢 |
+| 分块边界异常 | `--audio-chunk-boundary energy` | 回到上一代能量法边界 |
+| 单扩展不可用 | `--forced-aligner ""` 或 `--diarizer ""` | segment 模式不可用（需两者），标准模式正常 |
+| 排队过久 | 调大 `--max-concurrent-tasks` / `--scheduler-admission-timeout`，或降 `--gpu-memory-utilization` | 并发与显存权衡 |
+
 ---
 
 ## 7. 故障排查
@@ -240,6 +274,15 @@ curl -s -X POST http://127.0.0.1:8000/v1/audio/transcriptions \
 | 启动报 `--api-server-count > 1` | 多进程会重复加载扩展 | 移除该参数；多实例用 §5 |
 | 双实例只有一个 die 有显存占用 | `ASCEND_VISIBLE_DEVICES`/设备节点写错 | 实例 B 用 `=1` 与 `/dev/davinci1` |
 | 扩展加载失败但无明确信息 | 某依赖缺失 | 容器内 `python3 -c "import pyannote.audio, torchcodec, silero_vad"` 逐个排查 |
+| segment 请求返回 503，消息含 `排队等待超过 Ns 未获得显存准入` | 排队超时（显存长期不足或查询失败） | 看 `/health/detail` 的 `lastBlock` / `degradedDevices`；降 `--gpu-memory-utilization`、扩展放 CPU、调大 `--max-concurrent-tasks` 或 `--scheduler-admission-timeout` |
+| 日志 `设备 npu:0 显存查询连续失败 N 次：降级为仅并发数限制` | `torch.npu.mem_get_info` 不可用或异常 | 服务仍可用（仅并发上限）；确认 torch_npu 版本；需要严格准入时把扩展放 CPU（不参与显存检查） |
+| 日志 `ASR 生成失败（prompt=primary…），回退备用 prompt 重试一次` | 仓库 chat template 与 vLLM 0.23 原生占位符契约不一致 | 回退成功即可继续；长期固定 `--asr-prompt-mode vllm` |
+| 请求报 `ASR prompt 中音频占位符 … 出现 N 次（期望 1 次）` | prompt 模板缺/多音频占位符 | `--asr-prompt-mode vllm`（`auto` 会自动回退一次） |
+| 对齐器日志 `加载路径 manual_to` | `device_map="npu:0"` 未被 accelerate/torch_npu 接受 | 已保留 dtype/attn 并手动 `.to(device)`，通常可用；若仍失败用 `--aligner-device cpu` |
+| 对齐器加载/前向报 `flash_attention_2` 相关错误 | checkpoint config 预置 FA2 | `--aligner-attn sdpa`（默认）或 `eager` |
+| 启动日志 `serve 阶段解析的设备档位为 X，但扩展加载时探测为 Y` | serve 阶段早于 vLLM 平台插件初始化，探测偏保守 | 显式 `--device-profile 310p|910b` 与 `--aligner-device/--diarizer-device` |
+| 说话人搬移失败（中文 RuntimeError，含 `--diarizer-device cpu` 建议） | torch_npu 未注册设备 / pyannote-torchaudio 内部 CUDA 假设 / 算子不支持 | 先 `--diarizer-device cpu` 跑通；确认容器已挂载 NPU 设备 |
+| CAM++ 报 `不支持的设备参数 'auto'` | 传了未归一的设备串 | 传明确设备（`cpu` / `npu:0`）；`auto` 需经 `normalize_device` 归一（服务侧已归一） |
 
 ---
 
@@ -252,3 +295,7 @@ curl -s -X POST http://127.0.0.1:8000/v1/audio/transcriptions \
   - vLLM 0.23 安全基线低于 0.24+；本方案面向内网离线，若对公网暴露需另做安全评估。
   - pyannote/CAM++ 在 310P 上的算子覆盖与 RTF、双实例显存隔离均为**待真机验证**项。
   - 昇腾分支使用 vLLM 原生 Qwen3-ASR；不再支持 vLLM 0.14 自定义模型后端与 CUDA 镜像。
+  - 调度器"未知显存降级"是**安全上界而非精确准入**：降级后仅保留并发上限，理论上仍可能 OOM（建议配合 `--gpu-memory-utilization` 留余量）。
+  - ASR prompt 的 `vllm` 模式是按 vLLM 0.23 原生契约构造的**最小模板**；若模型 chat template 与之差异较大，转写质量可能略低于 `repo` 模式（真机对比后再固定）。
+  - 显存预估常量（`--align-mem-*` / `--diar-mem-*`）仍是 GPU 经验值，昇腾实测后需标定。
+  - `finetuning/qwen3_asr_sft.py` 仍有 `torch.cuda.is_available()` 判断（仅影响微调脚本，NPU 上退化为 fp32），不在推理链路内。

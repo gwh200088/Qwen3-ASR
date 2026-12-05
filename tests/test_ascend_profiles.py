@@ -161,5 +161,45 @@ class DeviceProfileTest(unittest.TestCase):
         self.assertIs(scheduler.device_index, device_mod.device_index)
 
 
+class DetectionTest(unittest.TestCase):
+    """torch_npu 导入兜底与探测报告（fake torch，无 NPU 依赖）。"""
+
+    def test_npu_available_imports_torch_npu_when_missing(self):
+        fake_torch = types.SimpleNamespace(cuda=None)
+
+        def _import():
+            fake_torch.npu = _FakeNpu(True, "Ascend910B")
+            return True
+
+        with mock.patch.object(device_mod, "_torch", return_value=fake_torch), mock.patch.object(
+            device_mod, "torch_npu_importable", side_effect=_import
+        ):
+            self.assertTrue(device_mod.npu_available())
+
+    def test_detection_report_fields_and_npu_values(self):
+        fake = _fake_torch(npu=_FakeNpu(True, "Ascend310P3"), cuda=_FakeCuda(False))
+        with mock.patch.object(device_mod, "_torch", return_value=fake), mock.patch.object(
+            device_mod, "torch_npu_importable", return_value=True
+        ):
+            report = device_mod.detection_report()
+        self.assertTrue(report["torchNpuImportable"])
+        self.assertTrue(report["npuAvailable"])
+        self.assertFalse(report["cudaAvailable"])
+        self.assertEqual(report["vendor"], "npu")
+        self.assertEqual(report["primaryDevice"], "npu:0")
+        self.assertEqual(report["profile"], "310p")
+        self.assertEqual(report["npuDeviceName"], "Ascend310P3")
+
+    def test_detection_report_without_torch(self):
+        with mock.patch.object(device_mod, "_torch", return_value=None), mock.patch.object(
+            device_mod, "torch_npu_importable", return_value=False
+        ):
+            report = device_mod.detection_report()
+        self.assertEqual(report["vendor"], "cpu")
+        self.assertEqual(report["primaryDevice"], "cpu")
+        self.assertIsNone(report["torch"])
+        self.assertFalse(report["torchNpuImportable"])
+
+
 if __name__ == "__main__":
     unittest.main()

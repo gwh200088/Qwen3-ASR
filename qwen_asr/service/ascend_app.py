@@ -39,7 +39,7 @@ import os
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
-from .device import device_vendor, primary_device, resolve_profile
+from .device import detection_report, device_vendor, primary_device, resolve_profile
 from .extensions import ExtensionState, load_extensions
 from .middleware import TranscriptionsMiddleware, _send_json
 
@@ -101,7 +101,14 @@ class QwenAsrMiddleware:
     def __init__(self, app: Any) -> None:
         self.app = app
         config = load_extension_config()
-        ext_args = SimpleNamespace(**dict(config.get("ext_args") or {}))
+        ext_args_dict = dict(config.get("ext_args") or {})
+        # serve 阶段（早于 vLLM 平台初始化）的探测结果：仅用于比对告警，
+        # 扩展设备/档位一律以本阶段（build_app 之后）的运行时探测为准
+        for key in ("resolved_profile", "resolved_primary"):
+            value = config.get(key)
+            if value and not ext_args_dict.get(key):
+                ext_args_dict[key] = value
+        ext_args = SimpleNamespace(**ext_args_dict)
         model_path = str(config["model_path"])
         served_model_names = list(config.get("served_model_names") or [])
 
@@ -109,10 +116,11 @@ class QwenAsrMiddleware:
             getattr(ext_args, "device_profile", None), device=primary_device()
         )
         logger.info(
-            "QwenAsrMiddleware 开始加载扩展：model=%s，档位=%s，主设备=%s",
+            "QwenAsrMiddleware 开始加载扩展：model=%s，档位=%s，主设备=%s；探测=%s",
             model_path,
             profile.name,
             primary_device(),
+            detection_report(),
         )
         try:
             self.ext: ExtensionState = load_extensions(

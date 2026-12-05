@@ -30,6 +30,48 @@
 
 ---
 
+## 0.1 代码审查结论与处置（2026-12-06，加固轮）
+
+针对"ASR / 强制对齐 / 说话人识别三条链路能否都跑在昇腾卡上"做了代码审查 + 依赖审计，
+结论：**三条链路在代码层面均可上卡**，但发现 3 个会导致"跑不起来或永久挂起"的问题与
+3 个高概率报错点，本轮已全部修复或参数化，真机验证项见部署手册 §6.1。
+
+### 静态核对到的 vLLM 0.23 原生契约（关键依据）
+
+在容器内下载 `vllm==0.23.0` wheel 核对 `vllm/model_executor/models/qwen3_asr.py`、
+`vllm/multimodal/parse.py`、`vllm/inputs/llm.py`、`vllm/transformers_utils/processors/qwen3_asr.py`：
+
+| 事实 | 影响 |
+|---|---|
+| `Qwen3ASRMultiModalProcessor._get_prompt_updates` 用 `PromptReplacement(target=audio_token)` 把 prompt 中的音频占位符展开为特征长度个 token | **prompt 必须恰好包含每段音频一个 `tokenizer.audio_token`（缺省 `<|audio_pad|>`）**，数量不符直接失败 |
+| vLLM 侧 `Qwen3ASRProcessor` 从 tokenizer 读 `audio_token` / `audio_bos_token` / `audio_eos_token` | 占位符应从 tokenizer 取，而非硬编码 |
+| `Qwen3ASRMultiModalDataParser._parse_audio_data` 支持 dict（预计算特征）或标准音频项；`np.ndarray` / `torch.Tensor` / `(array, sr)` 直接采信（`np.ndarray` 不重采样） | 现有 `multi_modal_data={"audio": [16k float32 一维数组]}` 合法；需保证 dtype/维度/非空 |
+| `TextPrompt` 支持 `multi_modal_data` / `mm_processor_kwargs` | 现有 `engine_client.generate({"prompt":…, "multi_modal_data":…})` 形态可用 |
+| `audio_token` 在 HF processor 侧会按特征长度**预展开**（`replace_multimodal_special_tokens`） | vLLM 走 PromptReplacement，故 prompt 里只能放**一个**占位符 |
+
+### 依赖 CUDA 假设审计结论
+
+- 仓库推理链路（`qwen_asr/**`、`examples/**`）**零** `torch.cuda` / `.cuda(` / `"cuda"` 真实调用；
+  唯一真实调用在 `finetuning/qwen3_asr_sft.py`（微调脚本，NPU 上退化为 fp32，不属推理链路）；
+- `diarize()` 传给 pyannote 的是**内存 waveform 字典**（`{"waveform", "sample_rate"}`），
+  不触发 torchcodec/torchaudio 解码分支；
+- pyannote 4.0.7 / torchaudio / WeSpeaker 内部是否存在 CUDA 假设与算子限制**只能真机验证**；
+- CAM++ 的 Kaldi fbank 已改为固定在 CPU 计算（模型可上 NPU）。
+
+### 处置表
+
+| 编号 | 问题 | 处置 |
+|---|---|---|
+| P0-1 | 调度器显存查询失败/偏低时**无限等待**（无超时、无降级） | 已修：未知显存连续失败达 `--scheduler-unknown-memory-grace` 次后降级为仅并发限制（只告警一次，查询恢复自动重新纳管）；队列非空时周期重查；排队超 `--scheduler-admission-timeout` 抛错并映射 **503**；`stats()` 增 `degradedDevices` / `memoryQueryState` / `lastBlock` / `queuedOldestAgeSec` |
+| P0-2 | serve 阶段早于 vLLM 平台初始化探测设备，可能把昇腾识别成 cpu/generic 并据此注入 vLLM 参数 | 已修：`npu_available()` 先 best-effort `import torch_npu`；新增 `detection_report()`；serve 把 `resolved_profile/resolved_primary` 写入 `QWEN_ASR_EXT_CONFIG`，扩展加载时重新探测并比对告警；昇腾环境特征与探测冲突时启动即告警 |
+| P0-3 | ASR prompt 与 vLLM 0.23 原生占位符契约未验证 | 已核对（见上表）并实现 `--asr-prompt-mode {auto,repo,vllm}`：提交前校验占位符数量、失败回退备用 prompt 重试一次、统一转可读错误；音频负载规范化为 16k 单声道 float32 |
+| P1-4 | 对齐器 `device_map="npu:0"` 依赖 accelerate，失败回退会**丢 dtype** | 已修：回退路径保留 `dtype` 与 `attn_implementation`；加载后打印实测 device/dtype |
+| P1-5 | 未显式指定 `attn_implementation`（config 若预置 FA2 会在 NPU 失败）；CPU 上仍可能用 bf16 | 已修：`--aligner-attn {auto,sdpa,eager}`（默认 sdpa）；cpu 设备强制 float32 |
+| P1-6 | 说话人搬移失败信息不可操作；CAM++ docstring 示例 `to("auto")` 会直接抛错；fbank 跑在设备上 | 已修：搬移失败抛中文 RuntimeError（含 `--diarizer-device cpu` 建议）；`to()` 校验设备串；新增 `feature_device`（默认 CPU） |
+| P2 | 显存预估常量为 GPU 经验值；适配器缺实例化冒烟 | 已参数化（`--align-mem-base-mb` / `--align-mem-per-batch-mb` / `--diar-mem-base-mb` / `--diar-mem-per-sec-mb`）；新增 4 个单测文件（调度准入 / 对齐器加载 / ASR prompt / 中间件适配器），静态验证 49 项全绿 |
+
+---
+
 ## 1. 结论摘要
 
 **总体可行**，但**不能直接复用现有 CUDA 镜像与依赖栈**，需要一层设备抽象和一个新的昇腾镜像。

@@ -1,5 +1,9 @@
 ## Fine-tuning Qwen3-ASR
 
+> **Scope note (Ascend branch)**: this fine-tuning guide is inherited from upstream and is
+> **CUDA-only**（`flash-attn` / `CUDA_VISIBLE_DEVICES` / `device_map="cuda:0"`）。本分支只做
+> 昇腾**推理部署**，不包含 Ascend 训练适配；昇腾推理请看 `docs/ascend-deployment-guide.md`。
+
 This script fine-tunes **Qwen3-ASR** using JSONL audio-text pairs. It supports multi-GPU training via `torchrun`.
 
 ### 1) Setup

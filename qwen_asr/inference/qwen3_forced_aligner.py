@@ -358,7 +358,7 @@ class Qwen3ForcedAligner:
                 HuggingFace repo id or local directory.
             **kwargs:
                 Forwarded to `AutoModel.from_pretrained(...)`.
-                Typical examples: device_map="cuda:0", dtype=torch.bfloat16.
+                Typical examples: device_map="auto"（昇腾可显式 "npu:0"）, dtype=torch.bfloat16.
 
         Returns:
             Qwen3ForcedAligner:

@@ -34,9 +34,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-vllm = [
-  "vllm==0.14.0",
-]
+# Ascend 分支：vLLM / vLLM Ascend / torch_npu 由镜像基座提供（v0.23.0.post1 /
+# v0.23.0.post1-310p），**不要**通过 pip extra 安装 CUDA 版 vllm；
+# 安装本项目时使用 --no-deps 或手动挑依赖。
 diarization = ["pyannote.audio==4.0.7"]
 vad = ["silero-vad==6.2.3"]
 

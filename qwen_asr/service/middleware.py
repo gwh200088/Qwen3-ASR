@@ -48,6 +48,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+from .device import empty_cache
 from ..inference.utils import (
     MAX_ASR_INPUT_SECONDS,
     MAX_FORCE_ALIGN_INPUT_SECONDS,
@@ -339,15 +340,19 @@ def decode_audio_bytes(data: bytes):
 async def engine_generate(ext: ExtensionState, prompt: str, wav: Any) -> str:
     """经 vLLM engine client 生成一个分块的 ASR 输出（兼容层）。
 
-    - engine_client 由 serve 钩子经 vLLM ``init_app_state`` 捕获后注入 ext，
-      缺省时由 middleware 请求期懒解析（``scope["app"].state``）兜底；
+    - engine_client 由 middleware 请求期从 ``scope["app"].state`` 懒解析并缓存；
     - ``SamplingParams`` 延迟 import（vllm 顶层 import 在无 vLLM 环境不可用）；
+    - ``max_tokens`` 按设备档位（310P=512 / 910B=4096），避免 prompt+输出超过
+      ``--max-model-len``；
     - 防御式迭代：优先按异步生成器逐块消费取最后 output；若当前版本返回
       awaitable（非流式）则直接 await；取 ``outputs[0].text`` 前做空值防御。
     """
     from vllm import SamplingParams  # 延迟 import：保持本模块可离线 stub 测试
 
-    sampling_params = SamplingParams(temperature=0.0, max_tokens=4096)
+    sampling_params = SamplingParams(
+        temperature=0.0,
+        max_tokens=int(getattr(ext, "max_asr_tokens", 4096) or 4096),
+    )
     request_id = f"qwen-asr-transcription-{uuid.uuid4().hex}"
     generator = ext.engine_client.generate(
         {"prompt": prompt, "multi_modal_data": {"audio": [wav]}},
@@ -418,8 +423,14 @@ def _run_asr_align(
     # 分块边界：默认 silero-vad 语音停顿（不可用时自动回退能量法）；
     # --audio-chunk-boundary energy 强制最低能量点（上一代行为）
     use_vad = str(getattr(ext, "audio_chunk_boundary", "vad") or "vad") == "vad"
+    # 分块长度按设备档位（310P=120s / 910B=180s），硬上限仍为对齐器 180s
+    align_chunk_seconds = min(
+        int(getattr(ext, "align_chunk_seconds", MAX_FORCE_ALIGN_INPUT_SECONDS)
+            or MAX_FORCE_ALIGN_INPUT_SECONDS),
+        MAX_FORCE_ALIGN_INPUT_SECONDS,
+    )
     chunks = split_audio_into_chunks(
-        wav, SAMPLE_RATE, MAX_FORCE_ALIGN_INPUT_SECONDS, use_vad=use_vad
+        wav, SAMPLE_RATE, align_chunk_seconds, use_vad=use_vad
     )
     # 批量提交全部分块生成请求（engine 内部排队调度），再按序收集结果
     futures = []
@@ -574,7 +585,7 @@ def _run_diarize(ext: ExtensionState, wav: Any, min_speakers: Optional[int], max
     )
 
 
-def _release_gpu_cache() -> None:
+def _release_device_cache() -> None:
     """归还 PyTorch 缓存分配器保留的空闲显存块（仅本进程的扩展侧分配）。
 
     对齐/说话人前向结束后，缓存分配器会把空闲块留在自己手里不归还驱动，
@@ -584,13 +595,8 @@ def _release_gpu_cache() -> None:
     ``empty_cache`` 让队首重准入看到真实空闲显存；模型权重等在用块不受
     影响，vLLM 引擎进程的显存池也不受影响（独立进程独立分配器）。
     """
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:  # 防御性：释放失败不影响主流程（仅恢复到旧行为）
-        logger.debug("torch.cuda.empty_cache 失败", exc_info=True)
+    # 按运行时厂商分派（npu → torch.npu.empty_cache / cuda → torch.cuda.empty_cache）
+    empty_cache()
 
 
 def _parse_optional_int(value: Any) -> Optional[int]:
@@ -879,17 +885,21 @@ class TranscriptionsMiddleware:
     # -- 标准模式（OpenAI 兼容）----------------------------------------------
 
     async def _run_standard(self, send, wav, context, force_language, response_format, scope) -> None:
-        """无 segment 粒度：1200s 分块 ASR（信号量限并发）→ OpenAI 标准响应。"""
+        """无 segment 粒度：按设备档位分块 ASR（信号量限并发）→ OpenAI 标准响应。"""
         ext = self.ext
         engine_client = self._resolve_engine_client(scope)
         if engine_client is None:
             await self._send_error(send, 500, "vLLM engine client 未初始化", "server_error")
             return
+        asr_chunk_seconds = int(
+            getattr(ext, "asr_chunk_seconds", MAX_ASR_INPUT_SECONDS)
+            or MAX_ASR_INPUT_SECONDS
+        )
         chunks = await asyncio.to_thread(
             split_audio_into_chunks,
             wav,
             SAMPLE_RATE,
-            MAX_ASR_INPUT_SECONDS,
+            asr_chunk_seconds,
             use_vad=str(getattr(ext, "audio_chunk_boundary", "vad") or "vad") == "vad",
         )
         semaphore = asyncio.Semaphore(max(1, int(ext.align_batch_size)))
@@ -960,7 +970,7 @@ class TranscriptionsMiddleware:
                 # 归还缓存分配器保留的空闲显存块：必须在 slot 释放前执行
                 # （slot 退出会立即触发队首重准入，晚于此则下一个排队任务
                 # 仍按偏低的空闲显存误判而继续滞留队列）
-                await asyncio.to_thread(_release_gpu_cache)
+                await asyncio.to_thread(_release_device_cache)
         for result in results:
             if isinstance(result, BaseException):
                 raise result

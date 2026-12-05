@@ -16,10 +16,17 @@
 """
 qwen_asr.service: qwen-asr-serve 的服务扩展逻辑模块（非独立服务）。
 
-包含 GPU 显存感知调度器、segment 转写管道纯逻辑、扩展状态与加载器，
-以及接管 /v1/audio/transcriptions 的 ASGI middleware。
+包含设备/显存感知调度器、segment 转写管道纯逻辑、扩展状态与加载器，
+以及接管 /v1/audio/transcriptions 的 ASGI middleware（含 vLLM --middleware
+适配器）。
 """
 
+from .ascend_app import QwenAsrMiddleware
+from .device import (
+    DeviceProfile,
+    primary_device,
+    resolve_profile,
+)
 from .extensions import ExtensionState, load_extensions
 from .middleware import TranscriptionsMiddleware
 from .pipeline import (
@@ -35,9 +42,13 @@ from .scheduler import GpuScheduler
 
 __all__ = [
     "GpuScheduler",
+    "DeviceProfile",
+    "primary_device",
+    "resolve_profile",
     "ExtensionState",
     "load_extensions",
     "TranscriptionsMiddleware",
+    "QwenAsrMiddleware",
     "DiarizationTurn",
     "LANGUAGE_NAME_TO_CODE",
     "LANGUAGE_CODE_TO_NAME",

@@ -17,7 +17,8 @@
 Minimal web demo for Qwen3ASRModel Streaming Inference (vLLM backend).
 
 Install:
-  pip install qwen-asr[vllm]
+  Ascend 分支：vLLM/vLLM Ascend 由官方 Ascend 镜像提供（不使用 pip extra）；
+  见 docs/ascend-deployment-guide.md。
 
 Run:
   python streaming/demo_qwen3_asr_vllm_streaming.py

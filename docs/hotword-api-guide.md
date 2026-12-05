@@ -6,7 +6,7 @@
 服务端把它作为 **system message** 拼进 chat template 后再送 vLLM。因此它是
 **软偏置**（引导解码倾向），不是强制词表——不保证一定识别成你给的写法。
 
-相关文档：`docs/deployment-guide.md` §8（API 完整说明）、§7.4（切分质量校验）。
+相关文档：`docs/ascend-deployment-guide.md`（部署/参数/验证/故障排查）。
 
 ---
 
@@ -159,8 +159,8 @@ FP16 inference
 | **segment 模式**（带 `timestamp_granularities[]=segment`） | `--max-concurrent-tasks`，**默认 2** | GPU 显存感知 FIFO 调度器 |
 | 标准模式（不带粒度参数） | `--align-batch-size`，**默认 4** | ASR 分块信号量 |
 
-segment 模式走**全局单一 FIFO 队列**，队首阻塞：队首任务检查其涉及的全部 cuda
-设备，任一空闲显存不足就继续等待（`scheduler.py`）。超过并发的请求**不会报错**，
+segment 模式走**全局单一 FIFO 队列**，队首阻塞：队首任务检查其涉及的全部加速器
+设备（`npu:N` / `cuda:N`），任一空闲显存不足就继续等待（`scheduler.py`）。超过并发的请求**不会报错**，
 而是排队。
 
 **因此客户端并发开太大没有意义**——只会让连接挂着排队，白占客户端线程与服务端
@@ -180,14 +180,14 @@ socket。建议：
 
 另需每设备 `gpu_reserve_mb` 安全余量（默认 1024 MB）。
 
-以你的双卡配置（`--aligner-device cuda:1 --diarizer-device cuda:1`）为例，
-aligner 与 diarizer 同在 cuda:1，单任务约 **2 GB**：
+以双设备配置（`--aligner-device npu:1 --diarizer-device npu:1`）为例，
+aligner 与 diarizer 同在 npu:1，单任务约 **2 GB**：
 
 ```
-可跑并发 ≈ (cuda:1 空闲显存 - gpu_reserve_mb) / 单任务需求
+可跑并发 ≈ (npu:1 空闲显存 - gpu_reserve_mb) / 单任务需求
 ```
 
-调参示例（先 `nvidia-smi` 看 cuda:1 实际空闲）：
+调参示例（先 `npu-smi info` 看 npu:1 实际空闲）：
 
 ```bash
     --max-concurrent-tasks 4 \
@@ -323,8 +323,8 @@ curl -s http://<host>:8000/health/detail | python3 -m json.tool
   "maxConcurrentTasks": 2,
   "gpuReserveMb": 1024,
   "devices": [
-    {"device": "cuda:0", "role": "vllm+aligner", "freeVramMb": 3210, "totalVramMb": 24576},
-    {"device": "cuda:1", "role": "diarizer",     "freeVramMb": 18240, "totalVramMb": 24576}
+    {"device": "npu:0", "role": "vllm+aligner", "deviceVendor": "npu", "freeVramMb": 3210, "totalVramMb": 65536},
+    {"device": "npu:1", "role": "diarizer",     "deviceVendor": "npu", "freeVramMb": 18240, "totalVramMb": 65536}
   ]
 }
 ```
@@ -338,7 +338,7 @@ curl -s http://<host>:8000/health/detail | python3 -m json.tool
 | `maxConcurrentTasks` | 服务端并发上限 | 想提吞吐需调 `--max-concurrent-tasks` 重启 |
 | `devices[].freeVramMb` | 各设备空闲显存（cpu 设备为 `null`） | 接近 `gpuReserveMb` 说明已到显存瓶颈 |
 
-同时 `nvidia-smi dmon -s u` 看 GPU 利用率：利用率未满且 `queuedTasks` 为 0，
+同时 `npu-smi info -t usage` 看 NPU 利用率：利用率未满且 `queuedTasks` 为 0，
 说明还有加压空间。
 
 ---

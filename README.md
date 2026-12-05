@@ -115,42 +115,27 @@ Run the following command to get the minimal installation with transformers-back
 pip install -U qwen-asr
 ```
 
-To enable the vLLM backend for faster inference and streaming support, run:
-
-```bash
-pip install -U qwen-asr[vllm]
-```
+The vLLM backend is provided by the deployment image on this branch. **Ascend 分支不再提供
+`qwen-asr[vllm]` pip extra**：vLLM / vLLM Ascend / torch_npu / CANN 必须来自官方 Ascend 基座镜像
+（`quay.io/ascend/vllm-ascend:v0.23.0.post1` / `v0.23.0.post1-310p`），pip 安装 CUDA 版 vLLM 会破坏 NPU 适配。
 
 If you want to develop or modify the code locally, install from source in editable mode:
 
 ```bash
-git clone https://github.com/QwenLM/Qwen3-ASR.git
+git clone https://github.com/gwh200088/Qwen3-ASR.git
 cd Qwen3-ASR
-pip install -e .
-# support vLLM backend
-# pip install -e ".[vllm]"
+pip install -e ".[diarization,vad]"
 ```
 
-> **Segment timestamps + speaker diarization service (this fork)**: install the extra groups
-> with `pip install -e ".[vllm,diarization,vad]"` and start with `qwen-asr-serve`.
-> `vad` pulls in `silero-vad`, used to place long-audio chunk boundaries on speech pauses
-> (weights ship inside the wheel, no network needed at run time; chunking automatically falls
-> back to the legacy energy method when it is missing). Deployment and parameters:
-> `docs/deployment-guide.md`.
+> **Segment timestamps + speaker diarization service (this fork)**: start with
+> `qwen-asr-serve` inside the Ascend image. `vad` pulls in `silero-vad`, used to place
+> long-audio chunk boundaries on speech pauses (weights ship inside the wheel, no network
+> needed at run time; chunking falls back to the energy method when missing).
+> Ascend deployment (910B / Atlas 300I Duo), dual-instance and parameter reference:
+> `docs/ascend-deployment-guide.md`；离线交付：`docs/ascend-offline-deployment.md`。
 
-Additionally, we recommend using FlashAttention 2 to reduce GPU memory usage and accelerate inference speed, especially for long inputs and large batch sizes.
-
-```bash
-pip install -U flash-attn --no-build-isolation
-```
-
-If your machine has less than 96GB of RAM and lots of CPU cores, run:
-
-```bash
-MAX_JOBS=4 pip install -U flash-attn --no-build-isolation
-```
-
-Also, you should have hardware that is compatible with FlashAttention 2. Read more about it in the official documentation of the [FlashAttention repository](https://github.com/Dao-AILab/flash-attention). FlashAttention 2 can only be used when a model is loaded in `torch.float16` or `torch.bfloat16`.
+> **FlashAttention 2 is not used on Ascend**：昇腾侧由 vLLM Ascend 提供融合算子，不要安装
+> CUDA 版 `flash-attn`；transformers 后端的对齐器在 NPU 上使用 `sdpa`（或 eager）。
 
 ### Python Package Usage
 
@@ -164,9 +149,9 @@ from qwen_asr import Qwen3ASRModel
 
 model = Qwen3ASRModel.from_pretrained(
     "Qwen/Qwen3-ASR-1.7B",
-    dtype=torch.bfloat16,
-    device_map="cuda:0",
-    # attn_implementation="flash_attention_2",
+    dtype=torch.bfloat16,  # 310P（300I Duo）请改用 torch.float16
+    device_map="auto",     # 昇腾上自动落到 npu:0；也可显式写 "npu:0"
+    # attn_implementation="sdpa",
     max_inference_batch_size=32, # Batch size limit for inference. -1 means unlimited. Smaller values can help avoid OOM.
     max_new_tokens=256, # Maximum number of tokens to generate. Set a larger value for long audio input.
 )
@@ -188,16 +173,16 @@ from qwen_asr import Qwen3ASRModel
 
 model = Qwen3ASRModel.from_pretrained(
     "Qwen/Qwen3-ASR-1.7B",
-    dtype=torch.bfloat16,
-    device_map="cuda:0",
-    # attn_implementation="flash_attention_2",
+    dtype=torch.bfloat16,  # 310P 请改用 torch.float16
+    device_map="auto",
+    # attn_implementation="sdpa",
     max_inference_batch_size=32, # Batch size limit for inference. -1 means unlimited. Smaller values can help avoid OOM.
     max_new_tokens=256, # Maximum number of tokens to generate. Set a larger value for long audio input.
     forced_aligner="Qwen/Qwen3-ForcedAligner-0.6B",
     forced_aligner_kwargs=dict(
-        dtype=torch.bfloat16,
-        device_map="cuda:0",
-        # attn_implementation="flash_attention_2",
+        dtype=torch.bfloat16,  # 310P 请改用 torch.float16
+        device_map="auto",
+        # attn_implementation="sdpa",
     ),
 )
 
@@ -218,7 +203,7 @@ For more detailed usage examples, please refer to the [example code](https://git
 
 #### vLLM Backend
 
-If you want the fastest inference speed with Qwen3-ASR, we strongly recommend using the vLLM backend by initializing the model with `Qwen3ASRModel.LLM(...)`. Example code is provided below. Note that you must install it via `pip install -U qwen-asr[vllm]`. If you want the model to output timestamps, it’s best to install FlashAttention via `pip install -U flash-attn --no-build-isolation` to speed up inference for the forced aligner model. Remember to wrap your code under `if __name__ == '__main__':` to avoid the `spawn` error described in [vLLM Troubleshooting](https://docs.vllm.ai/en/latest/usage/troubleshooting/#python-multiprocessing).
+If you want the fastest inference speed with Qwen3-ASR, use the vLLM backend by initializing the model with `Qwen3ASRModel.LLM(...)`. On this branch vLLM is provided by the Ascend deployment image (native Qwen3-ASR, no custom `ModelRegistry` registration), not by a pip extra. The forced aligner runs through the transformers backend on NPU with `sdpa`; CUDA `flash-attn` is not used. Remember to wrap your code under `if __name__ == '__main__':` to avoid the `spawn` error described in [vLLM Troubleshooting](https://docs.vllm.ai/en/latest/usage/troubleshooting/#python-multiprocessing).
 
 ```python
 import torch
@@ -232,9 +217,9 @@ if __name__ == '__main__':
         max_new_tokens=4096, # Maximum number of tokens to generate. Set a larger value for long audio input.
         forced_aligner="Qwen/Qwen3-ForcedAligner-0.6B",
         forced_aligner_kwargs=dict(
-            dtype=torch.bfloat16,
-            device_map="cuda:0",
-            # attn_implementation="flash_attention_2",
+            dtype=torch.bfloat16,  # 310P 请改用 torch.float16
+            device_map="auto",
+            # attn_implementation="sdpa",
         ),
     )
 
@@ -307,9 +292,9 @@ from qwen_asr import Qwen3ForcedAligner
 
 model = Qwen3ForcedAligner.from_pretrained(
     "Qwen/Qwen3-ForcedAligner-0.6B",
-    dtype=torch.bfloat16,
-    device_map="cuda:0",
-    # attn_implementation="flash_attention_2",
+    dtype=torch.bfloat16,  # 310P 请改用 torch.float16
+    device_map="auto",
+    # attn_implementation="sdpa",
 )
 
 results = model.align(
@@ -351,7 +336,7 @@ To launch the demo, you can use the following commands:
 qwen-asr-demo \
   --asr-checkpoint Qwen/Qwen3-ASR-1.7B \
   --backend transformers \
-  --cuda-visible-devices 0 \
+  --visible-devices 0 \
   --ip 0.0.0.0 --port 8000
 
 # Transformers backend + Forced Aligner (enable timestamps)
@@ -359,9 +344,9 @@ qwen-asr-demo \
   --asr-checkpoint Qwen/Qwen3-ASR-1.7B \
   --aligner-checkpoint Qwen/Qwen3-ForcedAligner-0.6B \
   --backend transformers \
-  --cuda-visible-devices 0 \
-  --backend-kwargs '{"device_map":"cuda:0","dtype":"bfloat16","max_inference_batch_size":8,"max_new_tokens":256}' \
-  --aligner-kwargs '{"device_map":"cuda:0","dtype":"bfloat16"}' \
+  --visible-devices 0 \
+  --backend-kwargs '{"device_map":"auto","dtype":"bfloat16","max_inference_batch_size":8,"max_new_tokens":256}' \
+  --aligner-kwargs '{"device_map":"auto","dtype":"bfloat16"}' \
   --ip 0.0.0.0 --port 8000
 
 # vLLM backend + Forced Aligner (enable timestamps)
@@ -369,11 +354,13 @@ qwen-asr-demo \
   --asr-checkpoint Qwen/Qwen3-ASR-1.7B \
   --aligner-checkpoint Qwen/Qwen3-ForcedAligner-0.6B \
   --backend vllm \
-  --cuda-visible-devices 0 \
+  --visible-devices 0 \
   --backend-kwargs '{"gpu_memory_utilization":0.7,"max_inference_batch_size":8,"max_new_tokens":2048}' \
-  --aligner-kwargs '{"device_map":"cuda:0","dtype":"bfloat16"}' \
+  --aligner-kwargs '{"device_map":"auto","dtype":"bfloat16"}' \
   --ip 0.0.0.0 --port 8000
 ```
+
+> 310P（300I Duo）上把 `--backend-kwargs` / `--aligner-kwargs` 的 `dtype` 改为 `float16`。
 
 Then open `http://<your-ip>:8000`, or access it via port forwarding in tools like VS Code.
 
@@ -382,24 +369,27 @@ Then open `http://<your-ip>:8000`, or access it via port forwarding in tools lik
 This demo supports two backends: transformers and vLLM. All backend-specific initialization parameters should be passed via `--backend-kwargs` as a JSON dict. If not provided, the demo will use sensible defaults.
 
 ```bash
-# Example: override transformers init args with flash attention
---backend-kwargs '{"device_map":"cuda:0","dtype":"bfloat16","attn_implementation":"flash_attention_2"}'
+# Example: override transformers init args with SDPA attention
+--backend-kwargs '{"device_map":"auto","dtype":"bfloat16","attn_implementation":"sdpa"}'
 
-# Example: override vLLM init args with 65% GPU memory
+# Example: override vLLM init args with 65% NPU memory
 --backend-kwargs '{"gpu_memory_utilization":0.65}'
 ```
 
-#### CUDA Device Notes
+#### Ascend Device Notes
 
-Because vLLM does not follow `cuda:0` style device selection, this demo selects GPUs by setting `CUDA_VISIBLE_DEVICES` via `--cuda-visible-devices`.
+This demo selects devices by setting `ASCEND_VISIBLE_DEVICES`（昇腾）/ `CUDA_VISIBLE_DEVICES`（CUDA）
+via `--visible-devices`（旧参数 `--cuda-visible-devices` 仍兼容）。
 
 ```bash
-# Use GPU 0
---cuda-visible-devices 0
+# Use device 0
+--visible-devices 0
 
-# Use GPU 1
---cuda-visible-devices 1
+# Use device 1（300I Duo 的第二个 die / 第二张卡）
+--visible-devices 1
 ```
+
+> 300I Duo 双实例部署请用容器隔离（见 `docs/ascend-deployment-guide.md` §5），不要让一个进程跨 die。
 
 #### Timestamps Notes
 
@@ -455,26 +445,30 @@ qwen-asr-demo-streaming \
 
 Then open `http://<your-ip>:8000`, or access it via port forwarding in tools like VS Code.
 
-## Deployment with vLLM
+## Deployment with vLLM (Ascend)
 
-vLLM officially provides day-0 model support for Qwen3-ASR for efficient inference. 
+vLLM 0.19+ provides native Qwen3-ASR support; this branch targets **vLLM 0.23 + vLLM Ascend 0.23**
+on Ascend 910B / Atlas 300I Duo. Do **not** install CUDA nightly wheels — use the official
+Ascend base image and the project image built from `docker/Dockerfile-qwen3-asr-ascend`.
 
-### Installation
-You can run Qwen3-ASR with vLLM nightly wheel or docker image. To install the nightly version of vLLM, we recommend using `uv` as the environment manager
 ```bash
-uv venv
-source .venv/bin/activate
-uv pip install -U vllm --pre \
-    --extra-index-url https://wheels.vllm.ai/nightly/cu129 \
-    --extra-index-url https://download.pytorch.org/whl/cu129 \
-    --index-strategy unsafe-best-match
-uv pip install "vllm[audio]" # For additional audio dependencies
+docker build -f docker/Dockerfile-qwen3-asr-ascend \
+  --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1-310p \
+  --build-arg TARGET=310p -t qwen3-asr-offline:ascend-310p .
 ```
 
+See `docs/ascend-deployment-guide.md` for hardware prerequisites, container device mounts,
+310P/910B startup profiles, dual-instance deployment and troubleshooting.
+
 ### Online Serving
-You can easily deploy Qwen3-ASR with vLLM by running the following command
+Inside the Ascend image, start the service through the project entrypoint
+（它会按设备档位注入 `--dtype/--max-model-len/--max-num-batched-tokens`，并挂载扩展中间件）：
+
 ```bash
-vllm serve Qwen/Qwen3-ASR-1.7B
+qwen-asr-serve /models/Qwen3-ASR-1.7B \
+  --served-model-name qwen3-asr \
+  --host 0.0.0.0 --port 8000 \
+  --device-profile 310p
 ```
 After the model server is successfully deployed, you can interact with it in multiple ways.
 
@@ -492,7 +486,7 @@ client = OpenAI(
 
 # Create multimodal chat completion request
 response = client.chat.completions.create(
-    model="Qwen/Qwen3-ASR-1.7B",
+    model="qwen3-asr",
     messages=[
         {
             "role": "user",
@@ -524,7 +518,7 @@ audio_url = "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen3-ASR-Repo/asr_
 audio_file = httpx.get(audio_url).content
 
 transcription = client.audio.transcriptions.create(
-    model="Qwen/Qwen3-ASR-1.7B",
+    model="qwen3-asr",
     file=audio_file,
 )
 
@@ -586,24 +580,42 @@ print(outputs[0].outputs[0].text)
 Please refer to [Qwen3-ASR-Finetuning](finetuning/) for detailed instructions on fine-tuning Qwen3-ASR.
 
 
-## Docker
+## Docker (Ascend)
 
-To make it easier to use our `qwen-asr` Python package, we provide a pre-built Docker image: [qwenllm/qwen3-asr](https://hub.docker.com/r/qwenllm/qwen3-asr). You only need to install the GPU driver and download the model files to run the code. Please follow the [NVIDIA Container Toolkit installation guide](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) to ensure Docker can access your GPU. If you are in Mainland China and have trouble reaching Docker Hub, you may use a registry mirror to accelerate image pulls.
-
-First, pull the image and start a container:
+This branch ships an **Ascend-only** image definition (`docker/Dockerfile-qwen3-asr-ascend`).
+The base image provides CANN / torch_npu / vLLM / vLLM Ascend; you only need the Ascend
+driver + HDK on the host and the model directories mounted at runtime.
 
 ```bash
-LOCAL_WORKDIR=/path/to/your/workspace
-HOST_PORT=8000
-CONTAINER_PORT=80
-docker run --gpus all --name qwen3-asr \
-    -v /var/run/docker.sock:/var/run/docker.sock -p $HOST_PORT:$CONTAINER_PORT \
-    --mount type=bind,source=$LOCAL_WORKDIR,target=/data/shared/Qwen3-ASR \
-    --shm-size=4gb \
-    -it qwenllm/qwen3-asr:latest
+# 310P（Atlas 300I Duo）
+docker build -f docker/Dockerfile-qwen3-asr-ascend \
+  --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1-310p \
+  --build-arg TARGET=310p -t qwen3-asr-offline:ascend-310p .
+
+# 910B（A2）
+docker build -f docker/Dockerfile-qwen3-asr-ascend \
+  --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1 \
+  --build-arg TARGET=910b -t qwen3-asr-offline:ascend-910b .
+
+docker run -d --name qwen3-asr --restart unless-stopped \
+  --shm-size=10g --net host \
+  --device /dev/davinci0 --device /dev/davinci_manager \
+  --device /dev/devmm_svm --device /dev/hisi_hdc \
+  -v /usr/local/dcmi:/usr/local/dcmi \
+  -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+  -v /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64 \
+  -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
+  -v /etc/ascend_install.info:/etc/ascend_install.info \
+  -e ASCEND_VISIBLE_DEVICES=0 \
+  -v /data/models:/models:ro -p 8000:8000 \
+  qwen3-asr-offline:ascend-310p \
+  qwen-asr-serve /models/Qwen3-ASR-1.7B --served-model-name qwen3-asr \
+    --host 0.0.0.0 --port 8000 --device-profile 310p
 ```
 
-After running the command, you will enter the container’s bash shell. Your local workspace (**replace** `/path/to/your/workspace` **with the actual path**) will be mounted inside the container at `/data/shared/Qwen3-ASR`. Port `8000` on the host is mapped to port `80` in the container, so you can access services running in the container via `http://<host-ip>:8000`. Note that services inside the container must bind to `0.0.0.0` (not `127.0.0.1`) for port forwarding to work.
+> 不再使用 `--gpus` / NVIDIA Container Toolkit；Ascend 设备通过 `--device` 或 Ascend Docker
+> Runtime 直通。300I Duo 双实例（每实例一个 die）、离线 wheel、内网交付与故障排查见
+> `docs/ascend-deployment-guide.md` 与 `docs/ascend-offline-deployment.md`。
 
 If you exit the container, you can start it again and re-enter it with:
 

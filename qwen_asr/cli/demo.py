@@ -129,8 +129,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  qwen-asr-demo --asr-checkpoint Qwen/Qwen3-ASR-1.7B\n"
             "  qwen-asr-demo --asr-checkpoint Qwen/Qwen3-ASR-1.7B --aligner-checkpoint Qwen/Qwen3-ForcedAligner-0.6B\n"
-            "  qwen-asr-demo --backend vllm --cuda-visible-devices 0\n"
-            "  qwen-asr-demo --backend transformers --backend-kwargs '{\"device_map\":\"cuda:0\",\"dtype\":\"bfloat16\",\"attn_implementation\":\"flash_attention_2\"}'\n"
+            "  qwen-asr-demo --backend vllm --visible-devices 0\n"
+            "  qwen-asr-demo --backend transformers --backend-kwargs '{\"device_map\":\"auto\",\"dtype\":\"bfloat16\",\"attn_implementation\":\"sdpa\"}'\n"
             "  qwen-asr-demo --backend vllm --backend-kwargs '{\"gpu_memory_utilization\":0.85}'\n"
         ),
         formatter_class=argparse.RawTextHelpFormatter,
@@ -152,11 +152,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--visible-devices",
         "--cuda-visible-devices",
+        dest="visible_devices",
         default="0",
         help=(
-            "Set CUDA_VISIBLE_DEVICES for the demo process (default: 0). "
-            "Use e.g. '0' or '1'"
+            "Set ASCEND_VISIBLE_DEVICES（昇腾）或 CUDA_VISIBLE_DEVICES（CUDA）"
+            " for the demo process (default: 0). Use e.g. '0' or '1'"
         ),
     )
 
@@ -166,7 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "JSON dict for backend-specific kwargs excluding checkpoints.\n"
             "Examples:\n"
-            "  transformers: '{\"device_map\":\"cuda:0\",\"dtype\":\"bfloat16\",\"attn_implementation\":\"flash_attention_2\",\"max_inference_batch_size\":32}'\n"
+            "  transformers: '{\"device_map\":\"auto\",\"dtype\":\"bfloat16\",\"attn_implementation\":\"sdpa\",\"max_inference_batch_size\":32}'\n"
             "  vllm        : '{\"gpu_memory_utilization\":0.8,\"max_inference_batch_size\":32}'\n"
         ),
     )
@@ -175,7 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "JSON dict for forced aligner kwargs (only used when --aligner-checkpoint is set).\n"
-            "Example: '{\"dtype\":\"bfloat16\",\"device_map\":\"cuda:0\"}'\n"
+            "Example: '{\"dtype\":\"bfloat16\",\"device_map\":\"auto\"}'\n"
         ),
     )
 
@@ -217,18 +219,21 @@ def _parse_json_dict(s: Optional[str], *, name: str) -> Dict[str, Any]:
     return obj
 
 
-def _apply_cuda_visible_devices(cuda_visible_devices: str) -> None:
-    v = (cuda_visible_devices or "").strip()
+def _apply_visible_devices(visible_devices: str) -> None:
+    """按运行时厂商设置可见设备（昇腾 ASCEND_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES）。"""
+    v = (visible_devices or "").strip()
     if not v:
         return
-    os.environ["CUDA_VISIBLE_DEVICES"] = v
+    from qwen_asr.service.device import npu_available
+
+    os.environ["ASCEND_VISIBLE_DEVICES" if npu_available() else "CUDA_VISIBLE_DEVICES"] = v
 
 
 def _default_backend_kwargs(backend: str) -> Dict[str, Any]:
     if backend == "transformers":
         return dict(
             dtype=torch.bfloat16,
-            device_map="cuda:0",
+            device_map="auto",
             max_inference_batch_size=4,
             max_new_tokens=512,
         )
@@ -243,7 +248,7 @@ def _default_backend_kwargs(backend: str) -> Dict[str, Any]:
 def _default_aligner_kwargs() -> Dict[str, Any]:
     return dict(
         dtype=torch.bfloat16,
-        device_map="cuda:0",
+        device_map="auto",
     )
 
 
@@ -481,7 +486,7 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    _apply_cuda_visible_devices(args.cuda_visible_devices)
+    _apply_visible_devices(args.visible_devices)
 
     backend = args.backend
     asr_ckpt = args.asr_checkpoint

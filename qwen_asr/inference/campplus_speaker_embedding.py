@@ -484,7 +484,7 @@ class CampplusSpeakerEmbedding:
     用法（serve 侧 ``--diarizer-embedding campplus`` 路径）::
 
         embedder = CampplusSpeakerEmbedding.from_pretrained(model_dir)
-        embedder.to("cuda:0")
+        embedder.to("auto")  # 昇腾上可显式写 "npu:0"
         embeddings = embedder(waveforms)  # [B, 1, T] -> np.ndarray [B, 192]
 
     pyannote SpeakerDiarization 前向调用面（``PyannoteAudioPretrainedSpeaker

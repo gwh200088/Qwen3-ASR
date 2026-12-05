@@ -42,30 +42,28 @@ Qwen3-ASR segment 级时间戳 + 说话人识别 API 调用示例（OpenAI 兼�
        proxy_read_timeout 900s;     # 长音频端到端耗时（含排队等待）
        proxy_send_timeout 900s;
 
-2. HF 门控模型：pyannote 管线（pyannote/speaker-diarization-community-1）为
-   门控模型，需设置 ``HF_TOKEN`` 或 ``PYANNOTE_API_TOKEN`` 环境变量（先在
-   模型页接受 user conditions，再到 hf.co/settings/tokens 创建 token）；
-   Docker 部署建议挂载 ``HF_HOME`` 卷缓存模型，避免每次启动重新下载。
+2. 模型目录：Ascend 离线部署把三个模型放到本地目录（``-v /data/models:/models:ro``），
+   启动命令全部传本地路径（不要传 HF repo id）；离线镜像无需 ``HF_TOKEN``。
 
-3. 显存参考（单卡 gpu_memory_utilization）：
+3. 显存参考（``--gpu-memory-utilization``，vLLM Ascend 下控制 NPU 内存占比）：
 
-   - A10 24GB：用默认即可（服务自动注入 0.70，双并发 1h 音频可行）；
-     仅单并发时可显式提到 0.75；
-   - T4 16GB：双并发 0.55 / 单并发 0.60；
-   - P4 8GB：不推荐承载长音频；仅短音频（≤10min）可用 0.35 +
-     ``--gpu-reserve-mb 512 --max-concurrent-tasks 1``。
+   - 910B 64GB：用默认 0.70（服务自动注入），双并发 1h 音频可行；
+   - 300I Duo 单 die 48GB：0.70 起步（fp16），必要时降到 0.60；
+   - 310P 上下文固定 4096、分块 120s，长音频依赖分块而非增大上下文。
 
-4. 多卡拓扑示例：
+4. 多设备拓扑示例（Ascend）：
 
-   - 两卡：``qwen-asr-serve <model> --aligner-device cuda:1 --diarizer-device cuda:1``
-     （vLLM 独占 GPU0，可用满 0.9）；
-   - 三卡：``--aligner-device cuda:1 --diarizer-device cuda:2``（各自独占，显存互不竞争）。
+   - 双设备：``qwen-asr-serve <model> --aligner-device npu:1 --diarizer-device npu:1``
+     （vLLM 独占主 NPU，可用满 0.9）；
+   - 多设备：``--aligner-device npu:1 --diarizer-device npu:2``（各自独占，显存互不竞争）。
 
-5. 依赖：``pip install qwen-asr[vllm,diarization,vad]``；系统需安装 ffmpeg
-   （torchcodec 依赖，torch 2.9 须配 ``torchcodec==0.9.*``）；``vad`` 可选——
-   silero-vad 用于长音频分块的语音停顿边界（权重随 wheel 自带、不联网），
-   未安装时分块边界自动回退能量法。segment 切分默认按句末标点，ASCII 句点走
+5. 依赖：Ascend 镜像自带 vLLM/vLLM Ascend/torch_npu（本项目 ``pip install -e ".[diarization,vad]"``
+   或镜像内 ``--no-deps`` 安装）；系统需安装 ffmpeg（torchcodec 依赖，须与镜像 torch 配对，
+   torch 2.10 用 ``torchcodec==0.10.*``）。``vad`` 可选——silero-vad 用于长音频分块的语音
+   停顿边界（权重随 wheel 自带、不联网），未安装时分块边界自动回退能量法。
+   segment 切分默认按句末标点，ASCII 句点走
    智能规则（``--period-split-rule smart``：小数/缩写/域名不切）。
+   部署手册：``docs/ascend-deployment-guide.md``。
 
 6. 与 OpenAI 标准的差异：OpenAI 规范中 ``segment`` 粒度配 ``verbose_json``
    返回无说话人的标准 segments；本服务将 ``segment`` 粒度定义为

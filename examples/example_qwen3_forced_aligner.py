@@ -198,9 +198,9 @@ def test_batch_mixed_inputs(aligner: Qwen3ForcedAligner) -> None:
 def main() -> None:
     aligner = Qwen3ForcedAligner.from_pretrained(
         MODEL_PATH,
-        dtype=torch.bfloat16,
-        device_map="cuda:0",
-        # attn_implementation="flash_attention_2",
+        dtype=torch.bfloat16,  # 310P（300I Duo）请改用 torch.float16
+        device_map="auto",
+        # attn_implementation="sdpa",
     )
 
     test_single_url(aligner)

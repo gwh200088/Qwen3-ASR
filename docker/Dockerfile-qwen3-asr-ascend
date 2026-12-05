@@ -1,0 +1,102 @@
+# Ascend NPU 镜像（vLLM 0.23 + vLLM Ascend，原生 Qwen3-ASR）
+#
+# 双目标：
+#   - Ascend 910B（A2，BF16，64GB）      → BASE_IMAGE=v0.23.0.post1，TARGET=910b
+#   - Atlas 300I Duo（310P，FP16，48GB/die）→ BASE_IMAGE=v0.23.0.post1-310p，TARGET=310p
+#
+# 本镜像只装"本项目额外依赖"；torch / torch_npu / vLLM / vLLM Ascend / CANN 均由
+# 官方基座提供，**不安装 CUDA 版 vllm/torch、不安装 flash-attn**。本项目包用
+# --no-deps 安装，避免 pip 把基座里的 torch/vllm 替换成 CUDA 版。
+#
+# 构建（仓库根目录，构建上下文需包含 qwen_asr/ 与 docker/wheels/）：
+#   310P：
+#     docker build -f docker/Dockerfile-qwen3-asr-ascend \
+#       --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1-310p \
+#       --build-arg TARGET=310p -t qwen3-asr-offline:ascend-310p .
+#   910B：
+#     docker build -f docker/Dockerfile-qwen3-asr-ascend \
+#       --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1 \
+#       --build-arg TARGET=910b -t qwen3-asr-offline:ascend-910b .
+#
+# 离线构建：先在联网机把 wheel 下到 docker/wheels/（目录内有 *.whl 即走 --no-index），
+# 例如 pip download --no-deps 各依赖到该目录；无联网机时也可在已有镜像内 pip download。
+#
+# torchcodec 版本：必须与基座内 torch 配对（torch 2.10 → 0.10.*；2.11 → 0.11.*）。
+# 默认按 vLLM Ascend 0.23 发布表用 0.10.*；构建前可在基座内 `pip show torch` 核对，
+# 不一致时用 --build-arg TORCHCODEC_VERSION=0.11.* 覆盖。
+#
+# 说明：构建期不强制 `torch.npu.is_available()`（构建容器通常不带 NPU 设备）；
+# 设备可用性、算子与 RTF 必须按部署手册在目标机 M0 验证。
+
+ARG BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1-310p
+FROM ${BASE_IMAGE}
+
+ARG TARGET=310p
+ARG TORCHCODEC_VERSION=0.10.*
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1
+
+# ffmpeg / libsndfile：torchcodec 与 pyannote/soundfile 的运行时依赖
+RUN apt-get update -y \
+    && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        libsndfile1 \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY docker/wheels/ /tmp/wheels/
+COPY . /tmp/qwen-asr-src/
+
+# 依赖安装要点：
+# - 先装带版本约束的 torchcodec + silero-vad；
+# - pyannote 与 torchcodec/silero 约束放在同一条 pip 命令里，避免 pyannote 的
+#   传递依赖把 torchcodec 升到 0.14+（与 torch 2.10 不配对）；
+# - 本项目用 --no-deps 安装，只装 qwen_asr 与控制台脚本，不替换基座 torch/vllm。
+RUN set -e; \
+    echo "[deps] target=${TARGET} torchcodec=${TORCHCODEC_VERSION}"; \
+    if ls /tmp/wheels/*.whl >/dev/null 2>&1; then \
+        echo "[deps] offline wheels: $(ls /tmp/wheels/*.whl | xargs -n1 basename | tr '\n' ' ')"; \
+        PIP_INSTALL="pip3 install --no-index --find-links=/tmp/wheels"; \
+    else \
+        echo "[deps] online install from pip index"; \
+        PIP_INSTALL="pip3 install -U --no-cache-dir"; \
+    fi; \
+    $PIP_INSTALL "torchcodec==${TORCHCODEC_VERSION}" "silero-vad==6.2.3"; \
+    $PIP_INSTALL \
+        "transformers==4.57.6" \
+        "accelerate==1.12.0" \
+        "nagisa==0.2.11" \
+        "soynlp==0.0.493" \
+        "qwen-omni-utils" \
+        librosa soundfile sox pytz flask; \
+    $PIP_INSTALL \
+        "pyannote.audio==4.0.7" \
+        "torchcodec==${TORCHCODEC_VERSION}" \
+        "silero-vad==6.2.3"; \
+    pip3 install --no-deps /tmp/qwen-asr-src; \
+    rm -rf /tmp/qwen-asr-src /tmp/wheels
+
+# 构建期校验：
+# 1. 全量语法编译 + pipeline/device 纯逻辑自测
+# 2. 依赖可导入（torch / vllm / torchcodec / silero-vad）；vllm_ascend 只打印版本，
+#    不强制断言（构建容器通常无 NPU 设备）
+# 3. 判别源码为新版：公开 --middleware 注入、设备档位参数、原生模型（无 vllm_backend）
+RUN set -e; \
+    PKG="$(python3 -c 'import qwen_asr, os; print(os.path.dirname(qwen_asr.__file__))')"; \
+    echo "[verify] qwen_asr at ${PKG}"; \
+    python3 -m compileall -q "$PKG"; \
+    python3 -c "import importlib.util; spec = importlib.util.spec_from_file_location('pipeline', '$PKG/service/pipeline.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.self_test()"; \
+    python3 -c "from qwen_asr.service.device import self_test; self_test()"; \
+    python3 -c "import torch, vllm, torchcodec, silero_vad; silero_vad.load_silero_vad(); print('[verify] torch', torch.__version__, '| vllm', vllm.__version__, '| torchcodec', torchcodec.__version__)"; \
+    python3 -c "import vllm_ascend; print('[verify] vllm_ascend', getattr(vllm_ascend, '__version__', 'unknown'))" || echo "[verify] WARNING: import vllm_ascend 失败（需在目标机带 NPU 设备验证）"; \
+    grep -q 'QwenAsrMiddleware' "$PKG/service/ascend_app.py"; \
+    grep -q 'device-profile' "$PKG/cli/serve.py"; \
+    grep -q 'vllm_primary_device' "$PKG/service/extensions.py"; \
+    test ! -d "$PKG/core/vllm_backend"; \
+    echo "[verify] OK"
+
+WORKDIR /workspace
+# 清空基座可能自带的 ENTRYPOINT，保证 `docker run <image> qwen-asr-serve ...` 可直接执行
+ENTRYPOINT []
+CMD ["bash"]

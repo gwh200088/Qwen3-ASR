@@ -17,8 +17,8 @@
 Examples for Qwen3ASRModel Streaming Inference (vLLM backend).
 
 Note:
-  Requires vLLM extra:
-    pip install qwen-asr[vllm]
+  Ascend 分支：vLLM/vLLM Ascend 由官方 Ascend 镜像提供，不使用 pip extra；
+  本示例需在含 vLLM 0.23 + vLLM Ascend 的环境运行（见 docs/ascend-deployment-guide.md）。
 """
 
 import io

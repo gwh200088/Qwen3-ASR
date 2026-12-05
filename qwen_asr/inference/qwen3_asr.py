@@ -13,6 +13,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Union
 
@@ -49,12 +50,22 @@ from .utils import (
     validate_language,
 )
 
-try:
-    from qwen_asr.core.vllm_backend import Qwen3ASRForConditionalGeneration
-    from vllm import ModelRegistry
-    ModelRegistry.register_model("Qwen3ASRForConditionalGeneration", Qwen3ASRForConditionalGeneration)
-except:
-    pass
+# 昇腾分支使用 vLLM 原生 Qwen3-ASR（v0.19+ 内置注册），不再自定义注册模型；
+# transformers 后端的 Auto 注册保留（对齐器/processor 需要）。
+
+
+def _chunk_seconds_from_env(default_seconds: int, max_seconds: int) -> int:
+    """读取 ``QWEN_ASR_CHUNK_SECONDS``（正整数，秒）；缺省/非法时用默认值并受上限约束。"""
+    raw = os.environ.get("QWEN_ASR_CHUNK_SECONDS", "").strip()
+    value = default_seconds
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = default_seconds
+        if value <= 0:
+            value = default_seconds
+    return min(int(value), int(max_seconds))
 
 
 @dataclass
@@ -266,7 +277,8 @@ class Qwen3ASRModel:
             from vllm import SamplingParams
         except Exception as e:
             raise ImportError(
-                "vLLM is not available. Install with: pip install qwen-asr[vllm]"
+                "vLLM is not available. Ascend 部署请使用含 vLLM/vLLM Ascend 的镜像"
+                "（本分支已移除 CUDA 版 vllm extra）"
             ) from e
 
         llm = vLLM(model=model, **kwargs)
@@ -366,7 +378,11 @@ class Qwen3ASRModel:
                 validate_language(ln)
                 langs_norm.append(ln)
 
-        max_chunk_sec = MAX_FORCE_ALIGN_INPUT_SECONDS if return_time_stamps else MAX_ASR_INPUT_SECONDS
+        # 昇腾保守默认：对齐块 180s、纯 ASR 块 120s；可用 QWEN_ASR_CHUNK_SECONDS 覆盖
+        max_chunk_sec = _chunk_seconds_from_env(
+            MAX_FORCE_ALIGN_INPUT_SECONDS if return_time_stamps else 120,
+            MAX_FORCE_ALIGN_INPUT_SECONDS,
+        )
 
         # chunk audios and record mapping
         chunks: List[AudioChunk] = []

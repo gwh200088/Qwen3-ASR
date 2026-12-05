@@ -127,14 +127,14 @@ def test_batch_with_timestamps(asr: Qwen3ASRModel) -> None:
 def main() -> None:
     asr = Qwen3ASRModel.from_pretrained(
         ASR_MODEL_PATH,
-        dtype=torch.bfloat16,
-        device_map="cuda:0",
-        # attn_implementation="flash_attention_2",
+        dtype=torch.bfloat16,  # 310P 请改用 torch.float16
+        device_map="auto",
+        # attn_implementation="sdpa",
         forced_aligner=FORCED_ALIGNER_PATH,
         forced_aligner_kwargs=dict(
-            dtype=torch.bfloat16,
-            device_map="cuda:0",
-            # attn_implementation="flash_attention_2",
+            dtype=torch.bfloat16,  # 310P 请改用 torch.float16
+            device_map="auto",
+            # attn_implementation="sdpa",
         ),
         max_inference_batch_size=32,
         max_new_tokens=256,

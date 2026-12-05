@@ -47,24 +47,33 @@ RUN apt-get update -y \
 
 COPY docker/wheels/ /tmp/wheels/
 COPY . /tmp/qwen-asr-src/
+COPY docker/ascend_constraints.py /tmp/ascend_constraints.py
 
 # 依赖安装要点：
+# - **护栏**：先快照基座关键包（torch / torchaudio / torchvision / numpy /
+#   transformers / tokenizers / torch_npu / triton）并生成 pip constraints，所有安装
+#   命令都带 `-c`，安装后再次校验——任何漂移直接让构建失败。
+#   实测教训：不加约束时 pyannote 依赖链会把 torch 升到 2.15.0、numpy 升到 2.5.5、
+#   拉入 triton 3.9.0，直接破坏 torch_npu/vLLM Ascend（torchcodec 报
+#   `libtorchcodec_core4.so: undefined symbol`）。
 # - 先装带版本约束的 torchcodec + silero-vad；
 # - pyannote 与 torchcodec/silero 约束放在同一条 pip 命令里，避免 pyannote 的
 #   传递依赖把 torchcodec 升到 0.14+（与 torch 2.10 不配对）；
+# - **不要安装/降级 transformers**：vllm-ascend 0.23.0.post1 硬钉 `transformers==5.5.4`
+#   （基座自带），降级会破坏 vLLM Ascend；本仓 transformers 后端已加 4.x/5.x 兼容封装；
 # - 本项目用 --no-deps 安装，只装 qwen_asr 与控制台脚本，不替换基座 torch/vllm。
 RUN set -e; \
     echo "[deps] target=${TARGET} torchcodec=${TORCHCODEC_VERSION}"; \
+    python3 /tmp/ascend_constraints.py snapshot /tmp/base_versions.json; \
     if ls /tmp/wheels/*.whl >/dev/null 2>&1; then \
         echo "[deps] offline wheels: $(ls /tmp/wheels/*.whl | xargs -n1 basename | tr '\n' ' ')"; \
-        PIP_INSTALL="pip3 install --no-index --find-links=/tmp/wheels"; \
+        PIP_INSTALL="pip3 install --no-index --find-links=/tmp/wheels -c /tmp/base_versions.json.txt"; \
     else \
         echo "[deps] online install from pip index"; \
-        PIP_INSTALL="pip3 install -U --no-cache-dir"; \
+        PIP_INSTALL="pip3 install --no-cache-dir -c /tmp/base_versions.json.txt"; \
     fi; \
     $PIP_INSTALL "torchcodec==${TORCHCODEC_VERSION}" "silero-vad==6.2.3"; \
     $PIP_INSTALL \
-        "transformers==4.57.6" \
         "accelerate==1.12.0" \
         "nagisa==0.2.11" \
         "soynlp==0.0.493" \
@@ -75,25 +84,55 @@ RUN set -e; \
         "torchcodec==${TORCHCODEC_VERSION}" \
         "silero-vad==6.2.3"; \
     pip3 install --no-deps /tmp/qwen-asr-src; \
-    rm -rf /tmp/qwen-asr-src /tmp/wheels
+    python3 /tmp/ascend_constraints.py verify /tmp/base_versions.json; \
+    rm -rf /tmp/qwen-asr-src /tmp/wheels /tmp/ascend_constraints.py
+
+# 310P 基座里 site-packages/triton 只有空目录（无任何 .py），会形成"空命名空间包"：
+# torch._dynamo 导入时执行 `triton.language.dtype` 直接 AttributeError，进而
+# transformers / vLLM 全部无法导入。仅在确认目录内没有任何 .py 时删除它
+# （真实 triton 安装不会被误删）；310P 本就不支持 triton-ascend。
+RUN set -e; \
+    TRITON_PATH="$(python3 -c "import importlib.util as u; s = u.find_spec('triton'); print(list(s.submodule_search_locations)[0] if s and s.submodule_search_locations else '')")"; \
+    if [ -n "$TRITON_PATH" ] && [ -d "$TRITON_PATH" ] && [ -z "$(find "$TRITON_PATH" -maxdepth 3 -name '*.py' -print -quit)" ]; then \
+        echo "[deps] 移除空的 triton 命名空间目录: $TRITON_PATH"; \
+        rm -rf "$TRITON_PATH"; \
+    else \
+        echo "[deps] triton 目录含 .py 或不存在，保持原样"; \
+    fi
+
+# 构建期校验用的 torch_npu 桩（不进 site-packages，仅本阶段 PYTHONPATH 挂载）
+COPY docker/npu_stub /tmp/npu_stub
 
 # 构建期校验：
-# 1. 全量语法编译 + pipeline/device 纯逻辑自测
-# 2. 依赖可导入（torch / vllm / torchcodec / silero-vad）；vllm_ascend 只打印版本，
-#    不强制断言（构建容器通常无 NPU 设备）
-# 3. 判别源码为新版：公开 --middleware 注入、设备档位参数、原生模型（无 vllm_backend）
+# 1. 全量语法编译 + pipeline/device 纯逻辑自测（直接按文件加载，不 import 包）
+# 2. 依赖可导入：torch / torchcodec / silero-vad 强校验；vllm / vllm_ascend 只打印版本
+#    （构建容器无 NPU 驱动时允许失败）
+# 3. 用 torch_npu 桩校验本仓 transformers 后端在**基座自带 transformers 版本**下可导入
+#    （4.x/5.x 兼容封装的构建期回归网）
+# 4. 判别源码为新版：公开 --middleware 注入、设备档位参数、原生模型（无 vllm_backend）
+#
+# 注意：构建容器通常没有 CANN 驱动（libascend_hal.so），torch 的 device backend
+# 自动加载会尝试 `import torch_npu` 并直接抛
+# `RuntimeError: Failed to load the backend extension: torch_npu`；transformers 5.x 的
+# `is_torch_npu_available()` 也会 `import torch_npu`。因此本 RUN 内：
+#   - 用 TORCH_DEVICE_BACKEND_AUTOLOAD=0 关闭自动加载（不写进镜像 ENV）；
+#   - 需要 import transformers / 本仓后端时，用 /tmp/npu_stub 提供 torch_npu 桩。
 RUN set -e; \
-    PKG="$(python3 -c 'import qwen_asr, os; print(os.path.dirname(qwen_asr.__file__))')"; \
+    export TORCH_DEVICE_BACKEND_AUTOLOAD=0; \
+    PKG="$(python3 -c "import importlib.util as u; print(u.find_spec('qwen_asr').submodule_search_locations[0])")"; \
     echo "[verify] qwen_asr at ${PKG}"; \
     python3 -m compileall -q "$PKG"; \
     python3 -c "import importlib.util; spec = importlib.util.spec_from_file_location('pipeline', '$PKG/service/pipeline.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.self_test()"; \
-    python3 -c "from qwen_asr.service.device import self_test; self_test()"; \
-    python3 -c "import torch, vllm, torchcodec, silero_vad; silero_vad.load_silero_vad(); print('[verify] torch', torch.__version__, '| vllm', vllm.__version__, '| torchcodec', torchcodec.__version__)"; \
+    python3 -c "import importlib.util; spec = importlib.util.spec_from_file_location('qwen_device', '$PKG/service/device.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.self_test()"; \
+    python3 -c "import torch, torchcodec, silero_vad; silero_vad.load_silero_vad(); print('[verify] torch', torch.__version__, '| torchcodec', torchcodec.__version__)"; \
+    PYTHONPATH=/tmp/npu_stub python3 -c "import transformers, qwen_asr; from qwen_asr.core.transformers_backend import Qwen3ASRConfig; print('[verify] backend import ok on transformers', transformers.__version__, '| config', type(Qwen3ASRConfig()).__name__)"; \
+    python3 -c "import vllm; print('[verify] vllm', vllm.__version__)" || echo "[verify] WARNING: import vllm 失败（构建容器无 NPU 驱动时属预期，需在目标机验证）"; \
     python3 -c "import vllm_ascend; print('[verify] vllm_ascend', getattr(vllm_ascend, '__version__', 'unknown'))" || echo "[verify] WARNING: import vllm_ascend 失败（需在目标机带 NPU 设备验证）"; \
     grep -q 'QwenAsrMiddleware' "$PKG/service/ascend_app.py"; \
     grep -q 'device-profile' "$PKG/cli/serve.py"; \
     grep -q 'vllm_primary_device' "$PKG/service/extensions.py"; \
     test ! -d "$PKG/core/vllm_backend"; \
+    rm -rf /tmp/npu_stub; \
     echo "[verify] OK"
 
 WORKDIR /workspace

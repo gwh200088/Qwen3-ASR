@@ -97,30 +97,36 @@ ls /data/models/pyannote-speaker-diarization-community-1   # 必须有 segmentat
 ```bash
 mkdir -p docker/wheels
 docker run --rm -v "$PWD/docker/wheels:/wheels" \
-  --entrypoint pip3 quay.io/ascend/vllm-ascend:v0.23.0.post1-310p \
-  download -d /wheels \
-    "torchcodec==0.10.*" "silero-vad==6.2.3" \
-    "transformers==4.57.6" "accelerate==1.12.0" \
-    "nagisa==0.2.11" "soynlp==0.0.493" "qwen-omni-utils" \
-    librosa soundfile sox pytz flask \
-    "pyannote.audio==4.0.7"
+  -v "$PWD/docker/ascend_constraints.py:/tmp/ascend_constraints.py:ro" \
+  --entrypoint sh quay.io/ascend/vllm-ascend:v0.23.0.post1-310p -c '
+    python3 /tmp/ascend_constraints.py snapshot /tmp/bv.json &&
+    pip3 download -d /wheels -c /tmp/bv.json.txt \
+      "torchcodec==0.10.*" "silero-vad==6.2.3" \
+      "accelerate==1.12.0" "nagisa==0.2.11" "soynlp==0.0.493" "qwen-omni-utils" \
+      librosa soundfile sox pytz flask \
+      "pyannote.audio==4.0.7"'
 ```
 
 说明：
 
 - 在**与目标同架构/Python 的基座镜像内**下载，避免平台不匹配；
-- 会连带下载 torch/torchaudio 等传递依赖（wheel 目录约 1.5~2GB）；目标机安装时
-  已存在的同版本 torch 会被判定 satisfied，不会覆盖 torch_npu 适配版本；
-- `torchcodec` 必须与基座 torch 配对（2.10→0.10.*，2.11→0.11.*）。
+- **必须带 `-c /tmp/bv.json.txt`（基座护栏约束）**，与构建期解析保持一致：锁死
+  torch/torchaudio/torchvision/transformers/tokenizers，避免下载/安装时把 torch 升级
+  （实测会把 torch 升到 2.15.0 并拉入 triton 3.9.0，直接破坏 torch_npu 与 vLLM Ascend）；
+- **不要用 `--no-deps`**：离线安装需要完整依赖闭包（pyannote 链含 lightning / matplotlib /
+  pyannote-core 等）；numpy 会被下载为 2.x（pyannote-core 6.x 要求 `numpy>=2.0`，
+  基座 1.26.4 不满足；vllm/vllm-ascend/torch_npu 对 numpy 无版本约束）；
+- **不要下载/降级 transformers**：vllm-ascend 0.23.0.post1 硬钉 `transformers==5.5.4`（基座自带）；
+- `torchcodec` 必须与基座 torch 配对（2.10→0.10.*，2.11→0.11.*）；
+- wheel 目录体积约 0.6~1.2GB（含 numpy/scipy/lightning/matplotlib 等）。
 
 Windows 构建机可用 PowerShell：
 
 ```powershell
-docker run --rm -v "${PWD}/docker/wheels:/wheels" --entrypoint pip3 `
-  quay.io/ascend/vllm-ascend:v0.23.0.post1-310p download -d /wheels `
-  "torchcodec==0.10.*" "silero-vad==6.2.3" "transformers==4.57.6" `
-  "accelerate==1.12.0" "nagisa==0.2.11" "soynlp==0.0.493" "qwen-omni-utils" `
-  librosa soundfile sox pytz flask "pyannote.audio==4.0.7"
+docker run --rm -v "${PWD}/docker/wheels:/wheels" `
+  -v "${PWD}/docker/ascend_constraints.py:/tmp/ascend_constraints.py:ro" `
+  --entrypoint sh quay.io/ascend/vllm-ascend:v0.23.0.post1-310p -c `
+  'python3 /tmp/ascend_constraints.py snapshot /tmp/bv.json; pip3 download -d /wheels -c /tmp/bv.json.txt "torchcodec==0.10.*" "silero-vad==6.2.3" "accelerate==1.12.0" "nagisa==0.2.11" "soynlp==0.0.493" "qwen-omni-utils" librosa soundfile sox pytz flask "pyannote.audio==4.0.7"'
 ```
 
 ### 4.2 传包与构建

@@ -72,6 +72,25 @@
 
 ---
 
+## 0.2 构建期实测发现（310P 基座 `v0.23.0.post1-310p`）
+
+在无 NPU 驱动的构建容器里实际构建时，暴露了 4 个与可行性假设不同的事实，均已在
+Dockerfile / 仓库代码中处理：
+
+| # | 实测事实 | 影响 | 处置 |
+|---|---|---|---|
+| 1 | 基座 Python 3.12.13、torch `2.10.0+cpu` + torch_npu `2.10.0.post4`，**transformers 5.5.4**，且 vllm-ascend 0.23.0.post1 **硬钉 `transformers==5.5.4`** | 原 Dockerfile 把 transformers 钉到 4.57.6 会破坏 vLLM Ascend；本仓 transformers 后端按 4.x API 编写 | Dockerfile 不再安装/降级 transformers；`modeling_qwen3_asr.py` 增加 `check_model_inputs` 4.x/5.x 兼容封装，`configuration_qwen3_asr.py` 的 `get_text_config` 增加 5.x 初始化期防御；补 `cache_position` 文档消除 5.x `auto_docstring` 报错 |
+| 2 | pyannote.audio 4.0.7 的依赖链（pyannote-core 6.x）要求 `numpy>=2.0`，基座是 1.26.4；vllm / vllm-ascend / torch_npu 对 numpy 无版本约束 | 约束 numpy 会 `ResolutionImpossible`；不约束则 pip 可能连带升级 torch | 新增 `docker/ascend_constraints.py`：快照基座 → pip constraints → 安装后复核，锁死 torch 家族与 transformers/tokenizers，**numpy 放开**（实测升至 2.5.5，torch 栈与 vLLM 不受影响） |
+| 3 | 不加护栏时，pyannote 依赖链会把 **torch 升到 2.15.0、numpy 升到 2.5.5、拉入 triton 3.9.0** | torch_npu / vLLM Ascend 被破坏，torchcodec 报 `libtorchcodec_core4.so: undefined symbol` | 护栏拦截（构建期 `[guard] OK 基座关键依赖未被改动`） |
+| 4 | 基座 `site-packages/triton` 只有空目录（无任何 `.py`），形成空命名空间包 | `torch._dynamo` 导入时 `triton.language.dtype` 报 AttributeError → `transformers` / vLLM **全部无法导入** | 构建期在"目录内无 `.py`"时删除该目录（真实 triton 安装不会被误删）；构建期用 `docker/npu_stub`（torch_npu 桩）验证后端可导入 |
+
+构建结果（310P，无驱动）：`[guard] OK 基座关键依赖未被改动`、`[deps] 移除空的 triton 命名空间目录`、
+`[verify] torch 2.10.0+cpu | torchcodec 0.10.0`、`[verify] backend import ok on transformers 5.5.4`、
+`[verify] vllm 0.23.0`、`[verify] OK`。**运行期（带 NPU 驱动）仍未验证**：transformers 5.5.4 下
+对齐器/processor 的实际前向、numpy 2.x 与基座 numba/scipy 的兼容性、pyannote 上卡等，见部署手册 §6.1。
+
+---
+
 ## 1. 结论摘要
 
 **总体可行**，但**不能直接复用现有 CUDA 镜像与依赖栈**，需要一层设备抽象和一个新的昇腾镜像。

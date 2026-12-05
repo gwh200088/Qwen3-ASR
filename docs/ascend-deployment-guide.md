@@ -58,7 +58,34 @@ docker build -f docker/Dockerfile-qwen3-asr-ascend \
 - 离线 wheel：先把依赖 wheel 放入 `docker/wheels/`，目录内有 `*.whl` 时构建自动走 `--no-index`；
   完整清单与下载方式见 `docs/ascend-offline-deployment.md`。
 - 构建期校验：`pipeline.self_test()`、`device.self_test()`、`torchcodec`/`silero_vad` 加载、源码标记 grep；
-  任一失败即构建失败。
+  任一失败即构建失败。构建容器通常没有 CANN 驱动，校验步骤会临时设置
+  `TORCH_DEVICE_BACKEND_AUTOLOAD=0` 避免 `import torch` 自动加载 `torch_npu` 失败
+  （该变量只在构建期生效，不写入镜像，运行时仍正常加载 torch_npu）；`vllm` / `vllm_ascend`
+  的导入在构建期只打印版本、失败仅告警。
+- **基座版本护栏**（`docker/ascend_constraints.py`）：构建先快照基座关键包并生成 pip constraints，
+  所有安装命令带 `-c`，安装后复核——`torch` / `torchaudio` / `torchvision` / `transformers` /
+  `tokenizers` / `torch_npu` / `triton` 任一漂移即构建失败。**numpy 不设约束**（pyannote-core 6.x
+  要求 `numpy>=2.0`，基座是 1.26.4；vllm / vllm-ascend / torch_npu 对 numpy 无版本约束）。
+  实测：不加护栏时 pyannote 依赖链会把 torch 升到 2.15.0、numpy 升到 2.5.5、拉入 triton 3.9.0，
+  直接破坏 torch_npu 与 vLLM Ascend。
+- **不要降级 transformers**：vllm-ascend 0.23.0.post1 硬钉 `transformers==5.5.4`（基座自带）；
+  本仓 transformers 后端已加 4.x/5.x 兼容封装（`check_model_inputs`、配置类 `get_text_config`）。
+- **空 triton 目录**：310P 基座 `site-packages/triton` 只有空目录（无 `.py`），会让 `torch._dynamo`
+  导入时 `triton.language.dtype` 报 AttributeError，进而 `transformers` / vLLM 全部无法导入；
+  构建期会在"目录内无任何 `.py`"时删除它（真实 triton 安装不会被误删）。
+- 构建期会用 `docker/npu_stub`（torch_npu 桩，仅本阶段 PYTHONPATH）验证本仓后端在基座自带
+  transformers 版本下可导入。
+
+成功日志应包含：
+
+```text
+[guard] OK 基座关键依赖未被改动
+[deps] 移除空的 triton 命名空间目录: /usr/local/python3.12.13/lib/python3.12/site-packages/triton
+[verify] torch 2.10.0+cpu | torchcodec 0.10.0
+[verify] backend import ok on transformers 5.5.4 | config Qwen3ASRConfig
+[verify] vllm 0.23.0
+[verify] OK
+```
 
 **镜像内容判别**：
 
@@ -283,6 +310,11 @@ curl -s -X POST http://127.0.0.1:8000/v1/audio/transcriptions \
 | 启动日志 `serve 阶段解析的设备档位为 X，但扩展加载时探测为 Y` | serve 阶段早于 vLLM 平台插件初始化，探测偏保守 | 显式 `--device-profile 310p|910b` 与 `--aligner-device/--diarizer-device` |
 | 说话人搬移失败（中文 RuntimeError，含 `--diarizer-device cpu` 建议） | torch_npu 未注册设备 / pyannote-torchaudio 内部 CUDA 假设 / 算子不支持 | 先 `--diarizer-device cpu` 跑通；确认容器已挂载 NPU 设备 |
 | CAM++ 报 `不支持的设备参数 'auto'` | 传了未归一的设备串 | 传明确设备（`cpu` / `npu:0`）；`auto` 需经 `normalize_device` 归一（服务侧已归一） |
+| 构建报 `ResolutionImpossible`（`pyannote-core ... numpy>=2.0` vs `numpy==1.26.4`） | 给 numpy 加了约束 | 不要约束 numpy（护栏已排除 numpy，仅守护 torch 家族与 transformers） |
+| 构建/运行报 `libtorchcodec_core4.so: undefined symbol` | pip 把 torch 升级了（torch_npu/vLLM Ascend 被破坏） | 用带护栏的 Dockerfile 重建；确认日志有 `[guard] OK 基座关键依赖未被改动` |
+| `import transformers` / `import vllm` 报 `module 'triton' has no attribute 'language'` | 基座空 triton 目录未移除 | 重新构建（构建期会移除空目录）；勿手工安装 PyPI `triton` |
+| 报 `check_model_inputs() missing 1 required positional argument: 'func'` 或 `Could not import module 'GenerationMixin'` | 镜像内是未加 4.x/5.x 兼容封装的旧源码 | 重新构建；`docker run --rm --entrypoint grep <image> -c "_check_model_inputs" .../modeling_qwen3_asr.py` 应 ≥1 |
+| 报 `'Qwen3ASRConfig' object has no attribute 'thinker_config'` | 同上（配置类未加 5.x 初始化期防御） | 重新构建 |
 
 ---
 

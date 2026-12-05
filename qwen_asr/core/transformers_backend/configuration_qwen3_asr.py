@@ -419,7 +419,14 @@ class Qwen3ASRConfig(PretrainedConfig):
         # Overridden for deeply nested config like Qwen2.5-Omni. We don't have any omni model
         # except for Qwen yet. This has to be generalized if more deeply nested configs are
         # added. NOTE: currently method used only by vLLM
-        return self.thinker_config.get_text_config()
+        #
+        # transformers 5.x 会在 `PretrainedConfig.__init__`（即本类 `super().__init__()`）内部
+        # 触发 `validate_token_ids` → `get_text_config(decoder=True)`，此时 `thinker_config`
+        # 尚未赋值；此时回退基类实现，避免 AttributeError（4.x 无此校验，行为不变）。
+        thinker_config = getattr(self, "thinker_config", None)
+        if thinker_config is None:
+            return super().get_text_config(decoder=decoder)
+        return thinker_config.get_text_config()
 
 
 __all__ = ["Qwen3ASRConfig", "Qwen3ASRThinkerConfig", "Qwen3ASRAudioEncoderConfig"]

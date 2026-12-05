@@ -38,13 +38,36 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import auto_docstring, can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
-from transformers.utils.generic import TransformersKwargs, check_model_inputs
+from transformers.utils.generic import TransformersKwargs
+from transformers.utils.generic import check_model_inputs as _check_model_inputs
 
 from .configuration_qwen3_asr import (
     Qwen3ASRAudioEncoderConfig,
     Qwen3ASRConfig,
     Qwen3ASRThinkerConfig,
 )
+
+
+def check_model_inputs(*args, **kwargs):
+    """兼容 transformers 4.x / 5.x 的 ``check_model_inputs``（保持既有 ``@check_model_inputs()`` 写法）。
+
+    - transformers 4.57：工厂形式，``@check_model_inputs()`` 返回装饰器；
+    - transformers 5.x：普通装饰器，签名 ``check_model_inputs(func)``（且已标记弃用，
+      推荐 ``merge_with_config_defaults``），工厂式无参调用会抛
+      ``TypeError: check_model_inputs() missing 1 required positional argument: 'func'``。
+
+    两种形态下本封装都返回可用的装饰器。
+    """
+    if args and callable(args[0]) and not kwargs:
+        return _check_model_inputs(*args, **kwargs)  # 5.x 直接装饰
+    try:
+        return _check_model_inputs(*args, **kwargs)  # 4.x 工厂
+    except TypeError:
+
+        def _decorator(func):
+            return _check_model_inputs(func)
+
+        return _decorator
 
 
 @use_kernel_forward_from_hub("RMSNorm")
@@ -996,6 +1019,11 @@ class Qwen3ASRThinkerTextModel(Qwen3ASRPreTrainedModel):
         cache_position: Optional[torch.LongTensor] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> Union[tuple, BaseModelOutputWithPast]:
+        r"""
+        cache_position (`torch.LongTensor` of shape `(sequence_length)`, *optional*):
+            Indices depicting the position of the input sequence tokens in the sequence.
+            （显式声明以满足 transformers 5.x `auto_docstring` 的参数文档校验）
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -1185,6 +1213,9 @@ class Qwen3ASRThinkerForConditionalGeneration(Qwen3ASRPreTrainedModelForConditio
             Labels for computing the masked language modeling loss. Indices should either be in `[0, ...,
             config.vocab_size]` or -100 (see `input_ids` docstring). Tokens with indices set to `-100` are ignored
             (masked), the loss is only computed for the tokens with labels in `[0, ..., config.vocab_size]`.
+        cache_position (`torch.LongTensor` of shape `(sequence_length)`, *optional*):
+            Indices depicting the position of the input sequence tokens in the sequence.
+            （显式声明以满足 transformers 5.x `auto_docstring` 的参数文档校验)
         """
 
         if inputs_embeds is None:

@@ -114,8 +114,9 @@ docker run --rm -v "$PWD/docker/wheels:/wheels" \
   torch/torchaudio/torchvision/transformers/tokenizers，避免下载/安装时把 torch 升级
   （实测会把 torch 升到 2.15.0 并拉入 triton 3.9.0，直接破坏 torch_npu 与 vLLM Ascend）；
 - **不要用 `--no-deps`**：离线安装需要完整依赖闭包（pyannote 链含 lightning / matplotlib /
-  pyannote-core 等）；numpy 会被下载为 2.x（pyannote-core 6.x 要求 `numpy>=2.0`，
-  基座 1.26.4 不满足；vllm/vllm-ascend/torch_npu 对 numpy 无版本约束）；
+  pyannote-core 等）；numpy 会被下载为 `>=2.0,<2.4`（pyannote-core 6.x 要求 `numpy>=2.0`，
+  基座 `mistral-common` 要求 `<2.4`、`numba` 要求 `<2.6`；基座自带 1.26.4 不满足），
+  该区间由 `ascend_constraints.py` 写入 constraints，离线 wheel 需与之匹配；
 - **不要下载/降级 transformers**：vllm-ascend 0.23.0.post1 硬钉 `transformers==5.5.4`（基座自带）；
 - `torchcodec` 必须与基座 torch 配对（2.10→0.10.*，2.11→0.11.*）；
 - wheel 目录体积约 0.6~1.2GB（含 numpy/scipy/lightning/matplotlib 等）。

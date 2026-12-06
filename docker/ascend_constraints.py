@@ -40,6 +40,12 @@ GUARDED = (
 #: 写入 pip constraints 的包（仅这些；torch_npu/triton 只校验不约束，避免 pip 解析失败）
 CONSTRAINED = ("torch", "torchaudio", "torchvision", "transformers", "tokenizers")
 
+#: 额外写入 constraints 的**版本区间**（不锁定具体版本，只划定安全范围）。
+#: numpy 必须 >=2.0（pyannote-core 6.x / contourpy 1.4），同时必须 <2.4
+#: （基座 mistral-common 1.11.7 要求 numpy<2.4），且 <2.6（基座 numba 0.67）。
+#: 不加区间时 pip 会装到 2.5.x，导致 `pip3 check` 报 mistral-common 冲突。
+EXTRA_CONSTRAINTS = ("numpy>=2.0,<2.4",)
+
 #: 仅记录、不守护的包（版本变化只打印，便于排查）
 INFORMATIONAL = ("numpy",)
 
@@ -64,6 +70,7 @@ def main():
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=2)
         lines = [f"{k}=={data[k]}" for k in CONSTRAINED if data.get(k)]
+        lines.extend(EXTRA_CONSTRAINTS)
         with open(path + ".txt", "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
         print("[guard] 基座关键版本快照:", data)

@@ -64,9 +64,12 @@ docker build -f docker/Dockerfile-qwen3-asr-ascend \
   的导入在构建期只打印版本、失败仅告警。
 - **基座版本护栏**（`docker/ascend_constraints.py`）：构建先快照基座关键包并生成 pip constraints，
   所有安装命令带 `-c`，安装后复核——`torch` / `torchaudio` / `torchvision` / `transformers` /
-  `tokenizers` / `torch_npu` / `triton` 任一漂移即构建失败。**numpy 不设约束**（pyannote-core 6.x
-  要求 `numpy>=2.0`，基座是 1.26.4；vllm / vllm-ascend / torch_npu 对 numpy 无版本约束）。
-  实测：不加护栏时 pyannote 依赖链会把 torch 升到 2.15.0、numpy 升到 2.5.5、拉入 triton 3.9.0，
+  `tokenizers` / `torch_npu` / `triton` 任一漂移即构建失败。**numpy 只划区间 `>=2.0,<2.4`**
+  （下界：pyannote-core 6.x / contourpy 1.4 要求 `numpy>=2.0`，基座是 1.26.4；上界：基座
+  `mistral-common 1.11.7` 要求 `numpy<2.4`、`numba 0.67` 要求 `<2.6`；vllm / vllm-ascend /
+  torch_npu 对 numpy 无版本约束）。实测装到 `2.3.5`；若放开不管，pip 会装 2.5.x 并使
+  `pip3 check` 报 mistral-common 冲突。
+  实测教训：不加护栏时 pyannote 依赖链会把 torch 升到 2.15.0、numpy 升到 2.5.5、拉入 triton 3.9.0，
   直接破坏 torch_npu 与 vLLM Ascend。
 - **不要降级 transformers**：vllm-ascend 0.23.0.post1 硬钉 `transformers==5.5.4`（基座自带）；
   本仓 transformers 后端已加 4.x/5.x 兼容封装（`check_model_inputs`、配置类 `get_text_config`）。

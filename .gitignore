@@ -28,3 +28,5 @@ venv/
 env/
 .claude/
 .spec-workflow/
+# CodeBuddy 项目数据（计划/会话等本地产物，不入库）
+.codebuddy/

@@ -480,7 +480,7 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 | `--segment-split-mode` | `punctuation` | segment 切分维度模式（仅 `--punctuation-split on` 时生效）：`punctuation`（默认，只按**句末标点 + 段长兜底**切分，静音间隙与句中说话人变化不切——修复"一句话被拆成两段"）/ `hybrid`（标点 + 间隙 + 说话人变化三维混合，上一代 punct 行为；`--segment-gap-threshold` 与 `--speaker-merge-gap` 仅此模式生效） |
 | `--period-split-rule` | `smart` | ASCII 句点规则（`smart`/`legacy`，仅 `--punctuation-split on` 时生效，vad-punct 镜像）：`smart`（默认）仅句末句点切分——小数 `3.14`、常见缩写 `Mr.`/`No.`、点后紧跟字母的 `U.S.A.`/域名不切；`legacy` 恢复"任何句点都切"的旧行为。规则细节与缩写表见 §2.7 / §8.3.3 |
 | `--audio-chunk-boundary` | `vad` | 长音频分块（segment 模式 180s / 标准模式 1200s）的边界检测（vad-punct 镜像）：`vad`（默认）silero-vad 在目标切点 ±5s 内找语音停顿，不可用时自动回退能量法并只告警一次；`energy` 强制最低能量点（上一代行为）。分块不变量（拼接逐采样一致）不受影响 |
-| `--max-segment-seconds` | `30.0` | segment 最大段长（秒） |
+| `--max-segment-seconds` | `30.0` | segment 最大段长（秒）。强切点恰好落在极短语气词（`吧？`/`呢`…）之前时延后一次切分，实际段长上限为 `本值 + 2s`（§8.3.3） |
 | `--align-batch-size` | `4` | 对齐批大小（亦为标准模式 ASR 并发上限） |
 | `--speaker-attribution` | `word` | 说话人归属模式：`word`（默认，词中点投票归属；说话人变化切分与同人二次聚合仅 hybrid 切分模式生效，见 §8.3.3）/ `segment`（段级重叠投票，升级前行为）。两种模式下逐块对齐容错与粗段兜底均生效 |
 | `--speaker-merge-gap` | `2.0` | word 模式同人相邻段合并阈值（秒）：自然停顿 < 该值且间隙无他人插话时合并为一段；`0` 表示不合并；负值启动报错；仅 word 归属模式且 **hybrid 切分模式**下生效（punctuation 模式下无操作——切分不含间隙维度，相邻段已由标点/段长边界确定）。**默认参数（gap 2.0 / merge_gap 2.0）下聚合不再触发**——间隙切分需间隙 ≥ 2.0s 与合并条件间隙 < 2.0s 互斥（无标点同人停顿 < 2.0s 本就不切分，无需聚合愈合）；仅当显式配置该值**大于** `--segment-gap-threshold` 时聚合生效（如旧组合 gap 0.8 + merge_gap 2.0） |
@@ -1022,11 +1022,12 @@ segment 切分利用 ASR 文本自带的句末标点，切分维度由 `--segmen
 | # | 切分条件 | 说明 |
 |---|---|---|
 | 1 | 句末标点硬边界 | **扫描全文**：句末标点连续串（`。！？；.!?;` 及换行）**及其后空白**之后落切点 → **恒切分，无视时间间隙**；`--punctuation-split off` 时关闭。**ASCII `.` 在 `--period-split-rule smart`（vad-punct 镜像默认）下须先通过智能规则**（非小数、点后不是 ASCII 字母/数字、点前词不在缩写表，§2.7）；`legacy` 恢复"见点就切" |
-| 2 | 段长 > `--max-segment-seconds` | 默认 30s 强切——**punctuation 模式下唯一的非标点切分来源** |
+| 2 | 段长 > `--max-segment-seconds` | 默认 30s 强切——**punctuation 模式下唯一的非标点切分来源**。触发强切的 item 为**极短语气词**（去标点后 ≤2 字且首字为 `吧呢吗啊呀哦嘛啦哇呗咯哟哈嘞呐咦喽`）时**延后一次**切分，把语气词并入前段（段长最多超出 2s），避免 `--max-segment-seconds` 恰好切在"…二十个是" \| "吧？" 之间 |
 | 3 | 跨对齐失败块边界 | 兜底块（§8.3.2）的字符区间边界**强制切分**——正常段不横跨兜底块文本（两模式均生效） |
 
 - **静音间隙与句中说话人变化均不触发切分**：一句话只要没有句末标点就不会被拆开（直接修复"一句话被拆成两段"）；代价是句中快速换人（无标点）时两人合入同一 segment，`speaker` 由段内词归属投票决定、`speakers` 为去重集合（§8.3.1）；
 - **逗号/顿号不是切分点**：`，、,` 保留段内，符合"一句话一个分段"；
+- **段长强切遇语气词延后**（vad-punct）：30s 边界恰好落在"吧？""呢？"这类极短语气词之前时（实测："…二十个是" \| "吧？" 两段、中间无标点），该语气词并入前段，切点落到它之后，段长允许超出 `--max-segment-seconds` 最多 2s；硬边界（粗段/失败块）与间隙触发的切分不延后。调参常量在 `qwen_asr/service/pipeline.py` 的 `_TAIL_PARTICLES` / `_TAIL_PARTICLE_DEFER_SECONDS`，回滚时清空白名单即可；
 - **ASCII 句点不是无条件切分点**（vad-punct，`--period-split-rule smart`）：`3.14` / `1.2.3` / `Mr. Smith` / `No. 5` / `U.S.A.` / `www.example.com` 不再被切碎；中文之间无空格的 `戊.己` 仍切（旧行为）；缩写表有限，未收录缩写仍会切（§12）；
 - ASR 不输出标点时全部边界按段长兜底（30s）处理。
 

@@ -434,6 +434,32 @@ def _coarse_vote(turns: List[DiarizationTurn], start: float, end: float) -> Tupl
     return speaker, speakers
 
 
+#: 段长强切延后判定的语气词首字集合：触发段长强切的 item 是极短语气词时
+#: 允许延后一次切分，避免 ``--max-segment-seconds`` 恰好切在"吧？""呢？"
+#: 之前（实测："…二十个是" | "吧？"，中间无标点）
+_TAIL_PARTICLES = frozenset("吧呢吗啊呀哦嘛啦哇呗咯哟哈嘞呐咦喽")
+#: 语气词 item 的最大字数（剥离空白与标点后）
+_TAIL_PARTICLE_MAX_CHARS = 2
+#: 语气词判定时剥离的字符（空白 + 中英文标点）
+_TAIL_PARTICLE_TRIM = frozenset(" \t\r\n。！？；，、,:.!?;\"'“”‘’")
+#: 延后切分允许超出的段长上限（秒）——超过此余量仍按原规则切分
+_TAIL_PARTICLE_DEFER_SECONDS = 2.0
+
+
+def _is_tail_particle(text: str) -> bool:
+    """对齐 token 是否为极短句末语气词（``吧？`` / ``呢`` / ``啊，``）。
+
+    剥离空白与标点后非空、字数 ≤ ``_TAIL_PARTICLE_MAX_CHARS`` 且首字属于
+    ``_TAIL_PARTICLES``。仅用于段长强切的延后判定，不改变 item 文本内容。
+    """
+    if not text:
+        return False
+    core = "".join(ch for ch in str(text) if ch not in _TAIL_PARTICLE_TRIM)
+    if not core or len(core) > _TAIL_PARTICLE_MAX_CHARS:
+        return False
+    return core[0] in _TAIL_PARTICLES
+
+
 def _split_groups(
     items: List[Tuple[str, float, float]],
     segment_gap_threshold: float,
@@ -451,6 +477,13 @@ def _split_groups(
       （无句末标点处的间隙切分阈值，默认 2.0）；
     - 或 ``item.end_time - 当前段首 item.start_time > max_segment_seconds``
       （段长强切，不受标点影响）。
+
+    段长强切延后（``_TAIL_PARTICLES``）：仅当**只有段长**触发、且当前 item
+    是极短语气词（``吧？`` / ``呢`` 等）、延后后段长仍不超过
+    ``max_segment_seconds + _TAIL_PARTICLE_DEFER_SECONDS`` 时不切分，把该
+    语气词并入当前段，让切点落到它之后——否则 30s 边界会恰好落在
+    "…二十个是" | "吧？" 之间（两个 segment，中间无标点）。硬边界触发与
+    间隙触发**不延后**，语义不变。
     """
     groups: List[List[Tuple[str, float, float]]] = []
     current: List[Tuple[str, float, float]] = []
@@ -458,13 +491,20 @@ def _split_groups(
         if current:
             gap = item[1] - current[-1][2]
             span = item[2] - current[0][1]
-            if (
-                (hard_boundaries is not None and hard_boundaries[i - 1])
-                or gap >= segment_gap_threshold
-                or span > max_segment_seconds
-            ):
-                groups.append(current)
-                current = []
+            hard = hard_boundaries is not None and hard_boundaries[i - 1]
+            gap_hit = gap >= segment_gap_threshold
+            span_hit = span > max_segment_seconds
+            if hard or gap_hit or span_hit:
+                defer = (
+                    span_hit
+                    and not hard
+                    and not gap_hit
+                    and _is_tail_particle(item[0])
+                    and span <= max_segment_seconds + _TAIL_PARTICLE_DEFER_SECONDS
+                )
+                if not defer:
+                    groups.append(current)
+                    current = []
         current.append(item)
     if current:
         groups.append(current)
@@ -1298,6 +1338,40 @@ def self_test() -> None:
     assert len(resp["segments"]) == 1
     assert resp["segments"][0]["end"] == 30.0
     assert resp["segments"][0]["text"] == "a b"
+
+    # ---- 3b. 段长强切延后（极短语气词）--------------------------------------
+
+    def _seq(n: int, *tail: Tuple[str, float, float]) -> List[Tuple[str, float, float]]:
+        """``n`` 个 1s 词 + 指定尾部 item（构造跨 30s 边界的对齐序列）。"""
+        return [(f"词{i}", float(i), float(i + 1)) for i in range(n)] + list(tail)
+
+    # 触发延后：29.0-29.9 的"是"之后，"吧？"(29.9-30.4) 跨过 30s → 不切，
+    # 语气词并入前段（段长 30.4s 超上限）；其后普通词"我"再触发切分
+    groups = _split_groups(
+        _seq(29, ("是", 29.0, 29.9), ("吧？", 29.9, 30.4), ("我", 30.4, 30.6)),
+        float("inf"),
+        30.0,
+    )
+    assert len(groups) == 2
+    assert groups[0][-1][0] == "吧？"
+    assert abs((groups[0][-1][2] - groups[0][0][1]) - 30.4) < 1e-9
+    assert groups[1] == [("我", 30.4, 30.6)]
+    # 非语气词不延后：同样位置换成"我们"→ 在它之前切分
+    groups = _split_groups(
+        _seq(29, ("是", 29.0, 29.9), ("我们", 29.9, 30.4)), float("inf"), 30.0
+    )
+    assert len(groups) == 2 and groups[0][-1][0] == "是"
+    # 超出延后余量（> max + 2s）仍切分
+    groups = _split_groups([("长句", 0.0, 32.5), ("吗？", 32.5, 33.0)], float("inf"), 30.0)
+    assert len(groups) == 2 and groups[1][0][0] == "吗？"
+    # 硬边界触发不延后
+    assert len(_split_groups([("甲", 0.0, 29.5), ("吧？", 29.5, 30.4)], float("inf"), 30.0, [True])) == 2
+    # 间隙触发不延后（gap 2.5 ≥ 2.0）
+    assert len(_split_groups([("甲", 0.0, 29.5), ("吧？", 32.0, 32.5)], 2.0, 30.0)) == 2
+    # 语气词判定
+    assert _is_tail_particle("吧？") and _is_tail_particle("呢") and _is_tail_particle("啊，")
+    assert not _is_tail_particle("") and not _is_tail_particle("不是")
+    assert not _is_tail_particle("吧唧吧唧")
 
     # ---- 4. 文本划分保留标点/空格 与 找不到回退拼接 --------------------------
     full = "Hello, world. Nice to meet you."

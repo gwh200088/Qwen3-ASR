@@ -130,6 +130,47 @@ docker run --rm -v "${PWD}/docker/wheels:/wheels" `
   'python3 /tmp/ascend_constraints.py snapshot /tmp/bv.json; pip3 download -d /wheels -c /tmp/bv.json.txt "torchcodec==0.10.*" "silero-vad==6.2.3" "accelerate==1.12.0" "nagisa==0.2.11" "soynlp==0.0.493" "qwen-omni-utils" librosa soundfile sox pytz flask "pyannote.audio==4.0.7"'
 ```
 
+### 4.1b aarch64（Kunpeng / 300I Duo arm64 主机）
+
+基座是多架构镜像，但 `docker save` 只会导出**你本机架构**那一份。给 arm64 主机准备离线包时：
+
+```bash
+# 联网机上导出 arm64 基座（注意 --platform）
+docker pull --platform linux/arm64 quay.io/ascend/vllm-ascend:v0.23.0.post1-310p
+docker save quay.io/ascend/vllm-ascend:v0.23.0.post1-310p | gzip > ascend-base-310p-arm64.tar.gz
+
+# wheelhouse：在 arm64 基座内用 pip3 wheel（torch 家族已安装且被 constraints 锁定，会被跳过；
+# 不会把 torch 重新下载成 PyPI 版本）。注意 aarch64 不含 torchcodec（见部署手册 §3.1）。
+docker run --rm --platform linux/arm64 \
+  -v "$PWD/docker/wheels:/w" \
+  -v "$PWD/docker/ascend_constraints.py:/tmp/ascend_constraints.py:ro" \
+  --entrypoint sh quay.io/ascend/vllm-ascend:v0.23.0.post1-310p -c '
+    python3 /tmp/ascend_constraints.py snapshot /tmp/bv.json &&
+    pip3 wheel -c /tmp/bv.json.txt -w /w \
+      "silero-vad==6.2.3" "accelerate==1.12.0" "nagisa==0.2.11" "soynlp==0.0.493" \
+      "qwen-omni-utils" librosa soundfile sox pytz flask &&
+    pip3 wheel --no-deps -c /tmp/bv.json.txt -w /w "pyannote.audio==4.0.7" &&
+    pip3 wheel -c /tmp/bv.json.txt -w /w \
+      "asteroid-filterbanks>=0.4.0" "einops>=0.8.1" "huggingface-hub>=0.28.1" \
+      "lightning>=2.4" "matplotlib>=3.10.0" "opentelemetry-api>=1.34.0" \
+      "opentelemetry-exporter-otlp>=1.34.0" "opentelemetry-sdk>=1.34.0" \
+      "pyannote-core>=6.0.1" "pyannote-database>=6.1.1" "pyannote-metrics>=4.0.0" \
+      "pyannote-pipeline>=4.0.0" "pyannoteai-sdk>=0.3.0" "pytorch-metric-learning>=2.8.1" \
+      "rich>=13.9.4" "safetensors>=0.5.2" "torch-audiomentations>=0.12.0" "torchmetrics>=1.6.1"'
+```
+
+目标机（arm64）：
+
+```bash
+docker load -i ascend-base-310p-arm64.tar.gz
+docker build -f docker/Dockerfile-qwen3-asr-ascend \
+  --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1-310p \
+  --build-arg TARGET=310p -t qwen3-asr-offline:ascend-310p .
+docker image inspect qwen3-asr-offline:ascend-310p --format '{{.Os}}/{{.Architecture}}'   # 应为 linux/arm64
+```
+
+> 离线 wheel 目录里出现 `nvidia-*`/`torch-*` 说明约束没生效，检查 `-c /tmp/bv.json.txt` 是否传入。
+
 ### 4.2 传包与构建
 
 需要保持目录结构：

@@ -84,6 +84,8 @@ Dockerfile / 仓库代码中处理：
 | 3 | 不加护栏时，pyannote 依赖链会把 **torch 升到 2.15.0、numpy 升到 2.5.5、拉入 triton 3.9.0** | torch_npu / vLLM Ascend 被破坏，torchcodec 报 `libtorchcodec_core4.so: undefined symbol` | 护栏拦截（构建期 `[guard] OK 基座关键依赖未被改动`） |
 | 4 | 基座 `site-packages/triton` 只有空目录（无任何 `.py`），形成空命名空间包 | `torch._dynamo` 导入时 `triton.language.dtype` 报 AttributeError → `transformers` / vLLM **全部无法导入** | 构建期在"目录内无 `.py`"时删除该目录（真实 triton 安装不会被误删）；构建期用 `docker/npu_stub`（torch_npu 桩）验证后端可导入 |
 
+| 5 | 基座是多架构镜像（amd64 + arm64），但构建产物只含构建机架构；x86 镜像在 Kunpeng/arm64 主机上 `exec format error`；且 **torchcodec 0.10 无 aarch64 wheel**（0.11+ 面向 torch 2.11），而 pyannote 4.x 硬声明 `torchcodec>=0.7` | 直接拷 x86 镜像到 ARM 主机无法启动；ARM 上照原 Dockerfile 装 torchcodec 会失败 | Dockerfile 依赖安装按 `uname -m` 分支：aarch64 跳过 torchcodec，pyannote 改 `--no-deps` + 显式依赖（pyannote 的 `core/io.py` 对 torchcodec 是 try/except 降级，服务侧只传内存 waveform）；文档给出 arm64 基座/交叉构建与离线 wheelhouse 配方 |
+
 构建结果（310P，无驱动）：`[guard] OK 基座关键依赖未被改动`、`[deps] 移除空的 triton 命名空间目录`、
 `[verify] torch 2.10.0+cpu | torchcodec 0.10.0`、`[verify] backend import ok on transformers 5.5.4`、
 `[verify] vllm 0.23.0`、`[verify] OK`。**运行期（带 NPU 驱动）仍未验证**：transformers 5.5.4 下

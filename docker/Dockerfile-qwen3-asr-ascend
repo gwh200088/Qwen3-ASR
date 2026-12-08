@@ -56,14 +56,19 @@ COPY docker/ascend_constraints.py /tmp/ascend_constraints.py
 #   实测教训：不加约束时 pyannote 依赖链会把 torch 升到 2.15.0、numpy 升到 2.5.5、
 #   拉入 triton 3.9.0，直接破坏 torch_npu/vLLM Ascend（torchcodec 报
 #   `libtorchcodec_core4.so: undefined symbol`）。
-# - 先装带版本约束的 torchcodec + silero-vad；
-# - pyannote 与 torchcodec/silero 约束放在同一条 pip 命令里，避免 pyannote 的
-#   传递依赖把 torchcodec 升到 0.14+（与 torch 2.10 不配对）；
+# - 先装 silero-vad；torchcodec 只在 x86_64 安装（与基座 torch 配对），
+#   **aarch64 上必须跳过**：torchcodec 0.10 没有 aarch64 wheel，0.11+ 面向 torch 2.11
+#   ABI（基座 torch 2.10），装上也是导入即失败；而 pyannote 4.x 的 `torchcodec>=0.7`
+#   是硬声明，因此 aarch64 改为 `pyannote.audio --no-deps` + 显式依赖列表（去掉 torchcodec）。
+#   本仓服务侧只用 soundfile/librosa 解码，且给 pyannote 传的是**内存 waveform 字典**，
+#   不触发 torchcodec 的音频 IO（pyannote 的 `core/io.py` 对该依赖是 try/except 降级）。
+# - x86_64 上 pyannote 与 torchcodec/silero 约束放在同一条 pip 命令里，避免传递依赖把
+#   torchcodec 升到 0.14+（与 torch 2.10 不配对）；
 # - **不要安装/降级 transformers**：vllm-ascend 0.23.0.post1 硬钉 `transformers==5.5.4`
 #   （基座自带），降级会破坏 vLLM Ascend；本仓 transformers 后端已加 4.x/5.x 兼容封装；
 # - 本项目用 --no-deps 安装，只装 qwen_asr 与控制台脚本，不替换基座 torch/vllm。
 RUN set -e; \
-    echo "[deps] target=${TARGET} torchcodec=${TORCHCODEC_VERSION}"; \
+    echo "[deps] target=${TARGET} torchcodec=${TORCHCODEC_VERSION} arch=$(uname -m)"; \
     python3 /tmp/ascend_constraints.py snapshot /tmp/base_versions.json; \
     if ls /tmp/wheels/*.whl >/dev/null 2>&1; then \
         echo "[deps] offline wheels: $(ls /tmp/wheels/*.whl | xargs -n1 basename | tr '\n' ' ')"; \
@@ -72,17 +77,42 @@ RUN set -e; \
         echo "[deps] online install from pip index"; \
         PIP_INSTALL="pip3 install --no-cache-dir -c /tmp/base_versions.json.txt"; \
     fi; \
-    $PIP_INSTALL "torchcodec==${TORCHCODEC_VERSION}" "silero-vad==6.2.3"; \
+    $PIP_INSTALL "silero-vad==6.2.3"; \
     $PIP_INSTALL \
         "accelerate==1.12.0" \
         "nagisa==0.2.11" \
         "soynlp==0.0.493" \
         "qwen-omni-utils" \
         librosa soundfile sox pytz flask; \
-    $PIP_INSTALL \
-        "pyannote.audio==4.0.7" \
-        "torchcodec==${TORCHCODEC_VERSION}" \
-        "silero-vad==6.2.3"; \
+    if [ "$(uname -m)" = "aarch64" ]; then \
+        echo "[deps] aarch64: 跳过 torchcodec（0.10 无 aarch64 wheel；0.11+ 与基座 torch 2.10 ABI 不兼容）"; \
+        $PIP_INSTALL --no-deps "pyannote.audio==4.0.7"; \
+        $PIP_INSTALL \
+            "asteroid-filterbanks>=0.4.0" \
+            "einops>=0.8.1" \
+            "huggingface-hub>=0.28.1" \
+            "lightning>=2.4" \
+            "matplotlib>=3.10.0" \
+            "opentelemetry-api>=1.34.0" \
+            "opentelemetry-exporter-otlp>=1.34.0" \
+            "opentelemetry-sdk>=1.34.0" \
+            "pyannote-core>=6.0.1" \
+            "pyannote-database>=6.1.1" \
+            "pyannote-metrics>=4.0.0" \
+            "pyannote-pipeline>=4.0.0" \
+            "pyannoteai-sdk>=0.3.0" \
+            "pytorch-metric-learning>=2.8.1" \
+            "rich>=13.9.4" \
+            "safetensors>=0.5.2" \
+            "torch-audiomentations>=0.12.0" \
+            "torchmetrics>=1.6.1"; \
+    else \
+        $PIP_INSTALL "torchcodec==${TORCHCODEC_VERSION}" "silero-vad==6.2.3"; \
+        $PIP_INSTALL \
+            "pyannote.audio==4.0.7" \
+            "torchcodec==${TORCHCODEC_VERSION}" \
+            "silero-vad==6.2.3"; \
+    fi; \
     pip3 install --no-deps /tmp/qwen-asr-src; \
     python3 /tmp/ascend_constraints.py verify /tmp/base_versions.json; \
     rm -rf /tmp/qwen-asr-src /tmp/wheels /tmp/ascend_constraints.py
@@ -124,8 +154,10 @@ RUN set -e; \
     python3 -m compileall -q "$PKG"; \
     python3 -c "import importlib.util; spec = importlib.util.spec_from_file_location('pipeline', '$PKG/service/pipeline.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.self_test()"; \
     python3 -c "import importlib.util; spec = importlib.util.spec_from_file_location('qwen_device', '$PKG/service/device.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.self_test()"; \
-    python3 -c "import torch, torchcodec, silero_vad; silero_vad.load_silero_vad(); print('[verify] torch', torch.__version__, '| torchcodec', torchcodec.__version__)"; \
+    python3 -c "import torch, silero_vad; silero_vad.load_silero_vad(); print('[verify] torch', torch.__version__)"; \
+    python3 -c "import torchcodec; print('[verify] torchcodec', torchcodec.__version__)" || echo "[verify] WARNING: torchcodec 不可用（aarch64 无兼容 wheel；服务侧不使用 soundfile/librosa 之外的解码）"; \
     PYTHONPATH=/tmp/npu_stub python3 -c "import transformers, qwen_asr; from qwen_asr.core.transformers_backend import Qwen3ASRConfig; print('[verify] backend import ok on transformers', transformers.__version__, '| config', type(Qwen3ASRConfig()).__name__)"; \
+    PYTHONPATH=/tmp/npu_stub python3 -c "import pyannote.audio; print('[verify] pyannote.audio', pyannote.audio.__version__)"; \
     python3 -c "import vllm; print('[verify] vllm', vllm.__version__)" || echo "[verify] WARNING: import vllm 失败（构建容器无 NPU 驱动时属预期，需在目标机验证）"; \
     python3 -c "import vllm_ascend; print('[verify] vllm_ascend', getattr(vllm_ascend, '__version__', 'unknown'))" || echo "[verify] WARNING: import vllm_ascend 失败（需在目标机带 NPU 设备验证）"; \
     grep -q 'QwenAsrMiddleware' "$PKG/service/ascend_app.py"; \

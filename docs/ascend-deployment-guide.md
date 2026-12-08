@@ -84,8 +84,10 @@ docker build -f docker/Dockerfile-qwen3-asr-ascend \
 ```text
 [guard] OK 基座关键依赖未被改动
 [deps] 移除空的 triton 命名空间目录: /usr/local/python3.12.13/lib/python3.12/site-packages/triton
-[verify] torch 2.10.0+cpu | torchcodec 0.10.0
+[verify] torch 2.10.0+cpu
+[verify] torchcodec 0.10.0            # x86_64；aarch64 打印 WARNING 并跳过（见 §3.1）
 [verify] backend import ok on transformers 5.5.4 | config Qwen3ASRConfig
+[verify] pyannote.audio 4.0.7
 [verify] vllm 0.23.0
 [verify] OK
 ```
@@ -93,13 +95,56 @@ docker build -f docker/Dockerfile-qwen3-asr-ascend \
 **镜像内容判别**：
 
 ```bash
+# 架构必须与目标主机一致（arm64 主机要求 linux/arm64）
+docker image inspect qwen3-asr-offline:ascend-310p --format '{{.Os}}/{{.Architecture}}'
 docker run --rm --entrypoint python3 qwen3-asr-offline:ascend-310p -c "
 from qwen_asr.service.device import self_test; self_test()
 from qwen_asr.service.pipeline import self_test as p; p()
-import torchcodec, silero_vad, vllm
-print('deps', torchcodec.__version__, vllm.__version__)
+import vllm, silero_vad
+print('deps', vllm.__version__)
 "
 ```
+
+---
+
+## 3.1 架构必须与主机匹配（x86 镜像不能跑在 arm64 主机）
+
+基座 `quay.io/ascend/vllm-ascend:v0.23.0.post1-310p` 是**多架构**镜像（`linux/amd64` + `linux/arm64`），
+但本项目构建出的镜像只包含**构建机器那一种架构**。把 x86 上构建的镜像拷到 Kunpeng / arm64
+服务器上启动，会看到：
+
+```text
+WARNING: The requested image's platform (linux/amd64) does not match the detected host platform (linux/arm64/v8)
+qwen-asr-serve: exec format error
+```
+
+`exec format error` 表示内核无法执行 x86 的 ELF——不是依赖缺失，也不是启动脚本写错。
+
+**做法（二选一）**：
+
+```bash
+# A. 在 arm64 主机上本地构建（推荐；离线做法见离线手册 4.1b）
+docker pull --platform linux/arm64 quay.io/ascend/vllm-ascend:v0.23.0.post1-310p
+docker build -f docker/Dockerfile-qwen3-asr-ascend \
+  --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1-310p \
+  --build-arg TARGET=310p -t qwen3-asr-offline:ascend-310p .
+
+# B. 在 x86 上交叉构建 arm64（需要 buildx + QEMU，慢）
+docker run --privileged --rm tonistiigi/binfmt --install arm64
+docker buildx build --platform linux/arm64 -f docker/Dockerfile-qwen3-asr-ascend \
+  --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1-310p \
+  --build-arg TARGET=310p -t qwen3-asr-offline:ascend-310p --load .
+```
+
+> **不要**在 arm64 主机上用 `--platform linux/amd64` 硬跑：需要 qemu-user 模拟 x86，
+> 推理性能不可用，且 Ascend 驱动/算子路径不受支持。
+
+**aarch64 上的 torchcodec**：`torchcodec` 0.10 没有 aarch64 wheel，0.11+ 面向 torch 2.11 ABI
+（基座是 torch 2.10），装上也是导入即失败。因此 Dockerfile 在 `uname -m = aarch64` 时
+**自动跳过 torchcodec**，并把 pyannote 改为 `pyannote.audio --no-deps` + 显式依赖列表
+（pyannote 4.x 的 `torchcodec>=0.7` 是硬声明，但其 `core/io.py` 对该依赖是 try/except 降级）。
+服务侧解码只用 `soundfile`/`librosa`，给 pyannote 传的是**内存 waveform 字典**，不触发
+torchcodec 的音频 IO，功能不受影响（构建日志会有 `[verify] WARNING: torchcodec 不可用...`）。
 
 ---
 
@@ -318,6 +363,9 @@ curl -s -X POST http://127.0.0.1:8000/v1/audio/transcriptions \
 | `import transformers` / `import vllm` 报 `module 'triton' has no attribute 'language'` | 基座空 triton 目录未移除 | 重新构建（构建期会移除空目录）；勿手工安装 PyPI `triton` |
 | 报 `check_model_inputs() missing 1 required positional argument: 'func'` 或 `Could not import module 'GenerationMixin'` | 镜像内是未加 4.x/5.x 兼容封装的旧源码 | 重新构建；`docker run --rm --entrypoint grep <image> -c "_check_model_inputs" .../modeling_qwen3_asr.py` 应 ≥1 |
 | 报 `'Qwen3ASRConfig' object has no attribute 'thinker_config'` | 同上（配置类未加 5.x 初始化期防御） | 重新构建 |
+| `WARNING: ... platform (linux/amd64) does not match the detected host platform (linux/arm64/v8)` + `qwen-asr-serve: exec format error` | 镜像架构与主机不一致（x86 镜像跑在 arm64） | 在目标架构构建：arm64 主机 `docker pull --platform linux/arm64` 后本地 `docker build`；或 x86 上 `docker buildx --platform linux/arm64`（见 §3.1） |
+| aarch64 构建报 `No matching distribution found for torchcodec==0.10.*` | 旧 Dockerfile 在 ARM 上仍装 torchcodec | 用当前 Dockerfile（aarch64 分支自动跳过 torchcodec，见 §3.1） |
+| aarch64 运行期有 `torchcodec is not installed correctly ... use audio preloaded as a waveform dictionary` 警告 | ARM 上无兼容 torchcodec，属预期降级 | 无需处理；服务走内存 waveform + soundfile/librosa 解码 |
 
 ---
 

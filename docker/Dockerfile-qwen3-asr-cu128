@@ -11,12 +11,16 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG BUNDLE_FLASH_ATTENTION=true
 
 RUN <<EOF
-apt update -y && apt upgrade -y && apt install -y --no-install-recommends  \
+# Acquire::Retries：archive.ubuntu.com 偶发 500/502（实测 index 下载中断会让 apt update
+# 直接失败并中止构建），提高重试次数以容忍抖动
+apt-get update -y -o Acquire::Retries=5 && apt-get upgrade -y -o Acquire::Retries=5 \
+&& apt-get install -y --no-install-recommends -o Acquire::Retries=5  \
     git \
     git-lfs \
     python3 \
     python3-pip \
     python3-dev \
+    build-essential \
     wget \
     vim \
     libsndfile1 \
@@ -37,6 +41,20 @@ RUN if [ "$BUNDLE_FLASH_ATTENTION" = "true" ]; then \
         && ln -s /opt/cmake-3.26.1/bin/* /usr/local/bin; \
     fi
 
+# 瘦身基座：用 nvidia/cuda:*-base（而非 -devel）时，镜像内没有 nvcc 与 CUDA 头文件，
+# 运行期 flashinfer 的 JIT 编译（vLLM 采样/attention 的兜底路径）会失败。传
+# --build-arg INSTALL_CUDA_COMPILER=true 补装 nvcc + cudart 头文件（约 1GB），
+# 保留 JIT 能力；devel 基座已自带这些，保持默认 false 即可（行为与旧构建一致）。
+ARG INSTALL_CUDA_COMPILER=false
+
+RUN if [ "$INSTALL_CUDA_COMPILER" = "true" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends \
+            cuda-compiler-12-8 \
+            cuda-cudart-dev-12-8 \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 RUN ln -s /usr/bin/python3 /usr/bin/python
 
 RUN git lfs install
@@ -46,6 +64,10 @@ WORKDIR /data/shared/Qwen3-ASR
 ENV MAX_JOBS=32
 ENV NVCC_THREADS=2
 ENV CCACHE_DIR=/root/.cache/ccache
+# PyPI 在国内网络下偶发 SSL EOF / 连接中断（实测会让 pip 反复回退版本并最终落到
+# sdist），放宽重试与超时，配合 build-essential 的 sdist 兜底编译提高构建成功率
+ENV PIP_RETRIES=10
+ENV PIP_TIMEOUT=60
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip3 install -U pip setuptools wheel

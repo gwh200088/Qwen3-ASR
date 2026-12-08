@@ -124,16 +124,27 @@ qwen-asr-serve: exec format error
 
 ```bash
 # A. 在 arm64 主机上本地构建（推荐；离线做法见离线手册 4.1b）
+#    310P
 docker pull --platform linux/arm64 quay.io/ascend/vllm-ascend:v0.23.0.post1-310p
 docker build -f docker/Dockerfile-qwen3-asr-ascend \
   --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1-310p \
   --build-arg TARGET=310p -t qwen3-asr-offline:ascend-310p .
+#    910B
+docker pull --platform linux/arm64 quay.io/ascend/vllm-ascend:v0.23.0.post1
+docker build -f docker/Dockerfile-qwen3-asr-ascend \
+  --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1 \
+  --build-arg TARGET=910b -t qwen3-asr-offline:ascend-910b .
 
 # B. 在 x86 上交叉构建 arm64（需要 buildx + QEMU，慢）
 docker run --privileged --rm tonistiigi/binfmt --install arm64
+#    310P
 docker buildx build --platform linux/arm64 -f docker/Dockerfile-qwen3-asr-ascend \
   --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1-310p \
   --build-arg TARGET=310p -t qwen3-asr-offline:ascend-310p --load .
+#    910B
+docker buildx build --platform linux/arm64 -f docker/Dockerfile-qwen3-asr-ascend \
+  --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.23.0.post1 \
+  --build-arg TARGET=910b -t qwen3-asr-offline:ascend-910b --load .
 ```
 
 > **不要**在 arm64 主机上用 `--platform linux/amd64` 硬跑：需要 qemu-user 模拟 x86，
@@ -148,7 +159,50 @@ torchcodec 的音频 IO，功能不受影响（构建日志会有 `[verify] WARN
 
 ---
 
+## 3.2 构建产物导出与服务器加载（跨机/离线交付）
+
+`docker save` 只会导出**当前本机架构**的那一份，所以导出前先核对：
+
+```bash
+docker image inspect qwen3-asr-offline:ascend-910b --format '{{.Os}}/{{.Architecture}}'
+# 目标为 Kunpeng/arm64 时必须输出 linux/arm64
+```
+
+导出（Linux，边压边存）：
+
+```bash
+docker save qwen3-asr-offline:ascend-910b | gzip > ascend-910b-arm64.tar.gz
+# 310P 同理：ascend-310p-arm64.tar.gz
+```
+
+Windows 构建机（`docker save` 不支持管道，分两步）：
+
+```powershell
+docker save -o _ascend-910b-arm64.tar qwen3-asr-offline:ascend-910b
+tar -czf ascend-910b-arm64.tar.gz -C . _ascend-910b-arm64.tar
+Remove-Item _ascend-910b-arm64.tar
+```
+
+服务器侧加载与校验：
+
+```bash
+gunzip -c /root/ascend-910b-arm64.tar.gz | docker load
+docker image inspect qwen3-asr-offline:ascend-910b --format '{{.Os}}/{{.Architecture}}'  # linux/arm64
+# 启动脚本里写的是 ascend-910b 时无需改名；否则：
+# docker tag qwen3-asr-offline:ascend-910b-arm64 qwen3-asr-offline:ascend-910b
+```
+
+> 镜像内已固化的内容：vLLM Ascend 基座、torch_npu、transformers、aligner/pyannote/silero 依赖、
+> `qwen-asr-serve` 入口。服务器只需 Ascend 驱动/固件（`/usr/local/Ascend/driver`、`npu-smi`、
+> `/dev/davinci*`）与模型目录，**不需要**再联网装 Python 包。
+
+---
+
 ## 4. 启动服务
+
+> 下面的模型路径以容器内 `/models` 的**实际目录名**为准。不同环境可能是
+> `Qwen3-ASR-1.7B` 或 `Qwen3-asr-1.7B` 等大小写差异，`--forced-aligner` /
+> `--diarizer` 同理；路径写错会直接报“模型目录不存在”。
 
 ### 4.1 310P（300I Duo，单 die 48GB）
 

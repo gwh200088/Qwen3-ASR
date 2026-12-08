@@ -85,6 +85,7 @@ Dockerfile / 仓库代码中处理：
 | 4 | 基座 `site-packages/triton` 只有空目录（无任何 `.py`），形成空命名空间包 | `torch._dynamo` 导入时 `triton.language.dtype` 报 AttributeError → `transformers` / vLLM **全部无法导入** | 构建期在"目录内无 `.py`"时删除该目录（真实 triton 安装不会被误删）；构建期用 `docker/npu_stub`（torch_npu 桩）验证后端可导入 |
 
 | 5 | 基座是多架构镜像（amd64 + arm64），但构建产物只含构建机架构；x86 镜像在 Kunpeng/arm64 主机上 `exec format error`；且 **torchcodec 0.10 无 aarch64 wheel**（0.11+ 面向 torch 2.11），而 pyannote 4.x 硬声明 `torchcodec>=0.7` | 直接拷 x86 镜像到 ARM 主机无法启动；ARM 上照原 Dockerfile 装 torchcodec 会失败 | Dockerfile 依赖安装按 `uname -m` 分支：aarch64 跳过 torchcodec，pyannote 改 `--no-deps` + 显式依赖（pyannote 的 `core/io.py` 对 torchcodec 是 try/except 降级，服务侧只传内存 waveform）；文档给出 arm64 基座/交叉构建与离线 wheelhouse 配方 |
+| 6 | 910B 基座 `v0.23.0.post1` 也是多架构，实测 arm64 变体为 **torch 2.10.0+cpu / transformers 5.5.4 / vllm 0.23.0 / vllm_ascend 0.23.0.post1 / numpy 1.26.4**，与 310P 基座同构 | 同一 Dockerfile 可同时服务两代硬件（`TARGET=910b`），torchcodec 版本无需改（默认 `0.10.*`） | 已交叉构建 `qwen3-asr-offline:ascend-910b-arm64` 并导出 tar；部署手册新增 §3.2 产物导出/加载，离线手册 §4.1b 泛化为 310P/910B 通用 |
 
 构建结果（310P，无驱动）：`[guard] OK 基座关键依赖未被改动`、`[deps] 移除空的 triton 命名空间目录`、
 `[verify] torch 2.10.0+cpu | torchcodec 0.10.0`、`[verify] backend import ok on transformers 5.5.4`、

@@ -279,6 +279,7 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 | `--period-split-rule` | `smart` | ASCII 句点规则（小数/缩写/域名不切） |
 | `--segment-split-mode` | `punctuation` | 标点优先；`hybrid` 加间隙/说话人变化 |
 | `--aligner-device` / `--diarizer-device` | 跟随主设备 | 可设 `npu:1` / `cpu`；传 `auto` 会被归一为主设备（等价于不传），但底层 `SpeakerDiarizer.from_pretrained(device="auto")` 会抛错，服务侧已归一 |
+| `--diarizer-npu-ops` | `off` | `off` / `pyanet-fp16`：只把 segmentation 搬到 NPU 并给 LSTM 打 FP16 输入包装，embedding/聚类留 CPU；失败自动回退 CPU。开启且未指定 `--diarizer-device` 时默认主设备 |
 | `--api-server-count` | 1 | >1 会被拒绝（每进程重复加载扩展，显存翻倍） |
 
 ### 4.4 310P 专属默认与已知限制
@@ -293,6 +294,38 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 | `--max-model-len` / `--max-num-batched-tokens` | `4096` | 310P 官方上下文上限 |
 | triton-ascend | 不安装 | 310P 不支持；基座里的空 `triton` 目录会被构建期删除 |
 | `npugraph_ex` | 不支持 | vllm-ascend 自动关闭，无需手工配置 |
+
+#### 4.4.1 说话人识别尝试上卡（`--diarizer-npu-ops`）
+
+默认 `off`（整条 pyannote 管线跟随 `--diarizer-device`）。开启 `pyanet-fp16` 时：
+
+- 只把 **segmentation** 搬到 NPU，并给其内部所有 `nn.LSTM` 安装 FP16 输入包装
+  （NPU 张量 fp16 进、fp32 出；CPU 张量原样直通）；
+- **embedding（含 CAM++）与 PLU/VBx 聚类留在 CPU**，不调用 `pipeline.to()`；
+- 未显式指定 `--diarizer-device` 时默认使用主设备（`npu:0`）；
+- 搬移或前向失败自动回退 CPU 并重试一次，`ExtensionState.diarizer_npu_ops_state`
+  记为 `fallback`，只告警一次；后续请求直接走 CPU。
+
+```bash
+--diarizer-npu-ops pyanet-fp16 \
+--diarizer-device npu:0
+```
+
+启动日志期望：
+
+```text
+说话人识别：segmentation 已搬至 npu:0（pyanet-fp16，包装 N 个 LSTM）；embedding/聚类保持 cpu
+```
+
+失败时：
+
+```text
+说话人识别 segmentation 在 NPU 上执行失败（RuntimeError: ACL stream synchronize failed...），已回退 cpu；...
+```
+
+> 该路径只在 910B 社区适配中验证过（分割网络 5s 音频 0.464s→0.017s、相对误差 0.247%、
+> 余弦 0.999999）；**310P 尚未验证**。310P 是否支持 LSTM FP16 需真机确认，失败会自动回退
+> CPU、不影响请求可用性。
 
 启动时建议显式固定这两项，日志与 `/health/detail` 的 `devices[].role` 可直接确认落卡：
 

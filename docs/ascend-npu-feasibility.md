@@ -86,6 +86,7 @@ Dockerfile / 仓库代码中处理：
 
 | 5 | 基座是多架构镜像（amd64 + arm64），但构建产物只含构建机架构；x86 镜像在 Kunpeng/arm64 主机上 `exec format error`；且 **torchcodec 0.10 无 aarch64 wheel**（0.11+ 面向 torch 2.11），而 pyannote 4.x 硬声明 `torchcodec>=0.7` | 直接拷 x86 镜像到 ARM 主机无法启动；ARM 上照原 Dockerfile 装 torchcodec 会失败 | Dockerfile 依赖安装按 `uname -m` 分支：aarch64 跳过 torchcodec，pyannote 改 `--no-deps` + 显式依赖（pyannote 的 `core/io.py` 对 torchcodec 是 try/except 降级，服务侧只传内存 waveform）；文档给出 arm64 基座/交叉构建与离线 wheelhouse 配方 |
 | 6 | 910B 基座 `v0.23.0.post1` 也是多架构，实测 arm64 变体为 **torch 2.10.0+cpu / transformers 5.5.4 / vllm 0.23.0 / vllm_ascend 0.23.0.post1 / numpy 1.26.4**，与 310P 基座同构 | 同一 Dockerfile 可同时服务两代硬件（`TARGET=910b`），torchcodec 版本无需改（默认 `0.10.*`） | 已交叉构建 `qwen3-asr-offline:ascend-910b-arm64` 并导出 tar；部署手册新增 §3.2 产物导出/加载，离线手册 §4.1b 泛化为 310P/910B 通用 |
+| 7 | 310P 对齐器 `masked_scatter` 触发 `IndexPutV2` AICPU fault（CANN 以 E39999 异步上报，请求仍 200，但对齐结果不可信）；pyannote segmentation 在 310P NPU 上直接 `ACL 507018`（请求 500） | 对齐需要绕开掩码写回；说话人识别不能整条管线放 310P NPU | 对齐器 310P 改 CPU 合并（一次性 INFO + 失败回退设备路径 + dtype/device 一致性）；diarizer 310P 默认 CPU，新增 `--diarizer-npu-ops pyanet-fp16` 只搬 segmentation 并给 LSTM 打 FP16 包装，失败自动回退 CPU 重试（310P 未验证，默认 off） |
 
 构建结果（310P，无驱动）：`[guard] OK 基座关键依赖未被改动`、`[deps] 移除空的 triton 命名空间目录`、
 `[verify] torch 2.10.0+cpu | torchcodec 0.10.0`、`[verify] backend import ok on transformers 5.5.4`、

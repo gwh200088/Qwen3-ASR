@@ -159,6 +159,14 @@ def build_extension_parser() -> argparse.ArgumentParser:
         default=None,
         help="说话人识别设备（缺省跟随 vLLM 主设备：npu:0 / cuda:0 / cpu）",
     )
+    parser.add_argument(
+        "--diarizer-npu-ops",
+        choices=["off", "pyanet-fp16"],
+        default="off",
+        help="说话人识别 NPU 算子开关（缺省 off）：pyanet-fp16=只把 segmentation 搬到 "
+        "NPU 并给 LSTM 打 FP16 输入包装，embedding/聚类留 CPU；失败自动回退 CPU。"
+        "开启且未显式指定 --diarizer-device 时默认使用主设备",
+    )
     parser.add_argument("--max-concurrent-tasks", type=int, default=2, help="segment 任务最大并发数")
     parser.add_argument("--gpu-reserve-mb", type=int, default=1024, help="每设备显存安全余量（MB）")
     parser.add_argument("--max-audio-seconds", type=float, default=3600.0, help="音频时长上限（秒）")

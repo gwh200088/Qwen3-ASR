@@ -61,6 +61,63 @@ _CAUSAL_MASK_EMBEDS_ARG = (
 )
 
 
+#: 已打印过"CPU 合并"日志的设备（避免每个 chunk 刷屏）
+_MERGE_CPU_LOGGED: set = set()
+
+
+def _merge_audio_features(
+    inputs_embeds: torch.Tensor,
+    audio_mask: torch.Tensor,
+    audio_features: torch.Tensor,
+    *,
+    on_cpu: bool,
+) -> torch.Tensor:
+    """把音频特征按占位掩码合并进文本 embedding。
+
+    Args:
+        inputs_embeds: ``[B, T, hidden]`` 文本 embedding（决定输出 dtype/device）。
+        audio_mask: 音频占位掩码（与 ``inputs_embeds`` 同设备时可广播）。
+        audio_features: 待写入的特征，元素数需与掩码 True 数一致。
+        on_cpu: True 时在 CPU 上做 ``masked_scatter`` 再搬回（310P 规避
+            ``IndexPutV2`` 的 AICPU fault）。
+
+    Returns:
+        合并后的 embedding（dtype/device 与输入一致）。
+    """
+    device = inputs_embeds.device
+    dtype = inputs_embeds.dtype
+    if on_cpu:
+        key = str(device)
+        if key not in _MERGE_CPU_LOGGED:
+            _MERGE_CPU_LOGGED.add(key)
+            logger.info(
+                "音频特征合并在 CPU 执行（规避 310P 的 IndexPut AICPU fault）: device=%s",
+                key,
+            )
+        try:
+            embeds_cpu = inputs_embeds.to("cpu")
+            merged = embeds_cpu.masked_scatter(
+                audio_mask.to("cpu"), audio_features.to("cpu", dtype=embeds_cpu.dtype)
+            )
+            return merged.to(device=device, dtype=dtype)
+        except Exception as exc:  # pragma: no cover - 需真实设备故障触发
+            logger.warning(
+                "CPU 合并音频特征失败（%s: %s），回退到 %s 上合并",
+                type(exc).__name__,
+                exc,
+                device,
+            )
+
+    try:
+        merged = inputs_embeds.masked_scatter(audio_mask, audio_features)
+    except Exception as exc:
+        raise RuntimeError(
+            f"音频特征合并在 {device} 上失败（{type(exc).__name__}: {exc}）。"
+            "310P 上可设 QWEN_ASR_ALIGNER_MERGE_ON_CPU=1 强制 CPU 合并。"
+        ) from exc
+    return merged.to(device=device, dtype=dtype)
+
+
 def _merge_audio_on_cpu(device: Any) -> bool:
     """音频特征合并是否改在 CPU 上执行（默认仅在昇腾 310P 上开启）。
 
@@ -1339,17 +1396,12 @@ class Qwen3ASRThinkerForConditionalGeneration(Qwen3ASRPreTrainedModelForConditio
             )
             audio_features = audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
             audio_mask = self.get_placeholder_mask(input_ids, inputs_embeds=inputs_embeds)
-            if _merge_audio_on_cpu(inputs_embeds.device):
-                # 310P：NPU 的 masked_scatter/index_put 走 AICPU 并 fault，
-                # 改为 CPU 合并后搬回（张量小，开销可忽略）
-                device = inputs_embeds.device
-                embeds_cpu = inputs_embeds.to("cpu")
-                merged = embeds_cpu.masked_scatter(
-                    audio_mask.to("cpu"), audio_features.to("cpu", dtype=embeds_cpu.dtype)
-                )
-                inputs_embeds = merged.to(device)
-            else:
-                inputs_embeds = inputs_embeds.masked_scatter(audio_mask, audio_features)
+            inputs_embeds = _merge_audio_features(
+                inputs_embeds,
+                audio_mask,
+                audio_features,
+                on_cpu=_merge_audio_on_cpu(inputs_embeds.device),
+            )
 
         if feature_attention_mask is not None:
             audio_feature_lengths = torch.sum(feature_attention_mask, dim=1)

@@ -74,18 +74,31 @@ def resolve_extension_devices(
     aligner_device: Optional[str],
     diarizer_device: Optional[str],
     primary: str,
+    npu_ops: str = "off",
 ) -> Tuple[str, str]:
     """解析对齐/说话人设备：未显式指定时跟随主设备，310P 上 diarizer 默认回退 CPU。
 
     310P 的 pyannote segmentation（SincNet + 4×BiLSTM）在 NPU 上会触发
     ``ACL stream synchronize failed, error code:507018``（AICPU exception，
     实测于 2026-12-09），因此 ``--diarizer-device`` 未显式指定时默认用 cpu 并告警；
-    显式传 ``npu:*`` 仍按用户意图执行（便于后续验证 LSTM FP16 补丁）。
+    显式传 ``npu:*`` 仍按用户意图执行（便于验证 LSTM FP16 补丁）。
+
+    ``npu_ops != "off"`` 表示用户显式要求说话人上卡：此时若未指定
+    ``--diarizer-device``，直接使用主设备（不再走 310P→CPU 降级）。
     """
     explicit_aligner = str(aligner_device or "").strip()
     explicit_diarizer = str(diarizer_device or "").strip()
     aligner = normalize_device(explicit_aligner or primary)
     diarizer = normalize_device(explicit_diarizer or primary)
+    npu_ops_enabled = str(npu_ops or "off").strip().lower() != "off"
+    if npu_ops_enabled and not explicit_diarizer:
+        logger.info(
+            "已开启 --diarizer-npu-ops=%s 且未显式指定 --diarizer-device："
+            "说话人识别使用主设备 %s（失败会自动回退 cpu）",
+            npu_ops,
+            diarizer,
+        )
+        return aligner, diarizer
     if (
         not explicit_diarizer
         and str(profile_name or "").strip().lower() == "310p"
@@ -94,7 +107,7 @@ def resolve_extension_devices(
         logger.warning(
             "设备档位 310p 且未显式指定 --diarizer-device：pyannote 的 LSTM/掩码算子在 "
             "310P NPU 上会触发 ACL 507018（aicpu exception），已自动改用 cpu；"
-            "如需上卡请显式传 --diarizer-device npu:0。"
+            "如需上卡请显式传 --diarizer-device npu:0 并开启 --diarizer-npu-ops。"
         )
         diarizer = "cpu"
     return aligner, diarizer
@@ -160,6 +173,8 @@ class ExtensionState:
 
     aligner_device: str = "cpu"
     diarizer_device: str = "cpu"
+    diarizer_npu_ops: str = "off"
+    diarizer_npu_ops_state: str = "off"
     device_profile: str = "generic"
     asr_chunk_seconds: int = 180
     align_chunk_seconds: int = 180
@@ -377,12 +392,14 @@ def _load_diarizer(
     token: Optional[str],
     embedding: str = "wespeaker",
     embedding_model: Optional[str] = None,
+    npu_ops: str = "off",
 ) -> Any:
     """加载 pyannote 说话人识别管线（token 优先级：入参 > PYANNOTE_API_TOKEN > HF_TOKEN）。
 
     SpeakerDiarizer.from_pretrained 内部以 token= 传参并设置 HF_TOKEN 环境变量
-    双保险，且自带 pipeline.to(device) 搬移（campplus 模式下 CAM++ 组件随其后
-    显式搬移），此处直接透传设备与 embedding 模式即可。
+    双保险；``npu_ops="off"`` 时走 ``pipeline.to(device)`` 整条管线搬移，
+    ``npu_ops="pyanet-fp16"`` 时只搬 segmentation 并给 LSTM 打 FP16 包装
+    （embedding/聚类留 CPU，失败自动回退）。
 
     embedding="campplus" 时加载后组件替换注入 CAM++ 中文声纹 + 3.1 式 AHC
     聚类（生效机制与模型维度由 SpeakerDiarizer 内 INFO 日志输出；模型目录
@@ -399,6 +416,7 @@ def _load_diarizer(
         device=device if device else None,
         embedding=embedding,
         embedding_model=embedding_model,
+        npu_ops=npu_ops,
     )
 
 
@@ -533,11 +551,17 @@ def load_extensions(
     vllm_primary = normalize_device(
         str(getattr(ext_args, "vllm_primary_device", "") or vllm_primary_device())
     )
+    diarizer_npu_ops = str(getattr(ext_args, "diarizer_npu_ops", "off") or "off").strip().lower()
+    if diarizer_npu_ops not in ("off", "pyanet-fp16"):
+        raise ValueError(
+            f"未知的 --diarizer-npu-ops 取值: {diarizer_npu_ops!r}；可选 off / pyanet-fp16"
+        )
     aligner_device, diarizer_device = resolve_extension_devices(
         profile.name,
         getattr(ext_args, "aligner_device", ""),
         getattr(ext_args, "diarizer_device", ""),
         vllm_primary,
+        npu_ops=diarizer_npu_ops,
     )
 
     aligner = None
@@ -599,6 +623,7 @@ def load_extensions(
             getattr(ext_args, "pyannote_token", None),
             embedding=diarizer_embedding,
             embedding_model=diarizer_embedding_model,
+            npu_ops=diarizer_npu_ops,
         )
     else:
         logger.info("说话人识别扩展已显式禁用（--diarizer 空串），不加载")
@@ -780,6 +805,10 @@ def load_extensions(
         scheduler=scheduler,
         aligner_device=aligner_device,
         diarizer_device=diarizer_device,
+        diarizer_npu_ops=diarizer_npu_ops,
+        diarizer_npu_ops_state=str(
+            getattr(diarizer, "_npu_ops_state", "off") if diarizer is not None else "off"
+        ),
         device_profile=profile.name,
         asr_chunk_seconds=asr_chunk_seconds,
         align_chunk_seconds=align_chunk_seconds,

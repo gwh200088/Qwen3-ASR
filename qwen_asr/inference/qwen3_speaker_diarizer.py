@@ -81,6 +81,64 @@ from .utils import (
 logger = logging.getLogger(__name__)
 
 
+def _segmentation_inference(pipeline: Any) -> Any:
+    """返回 pyannote 管线里的 segmentation 推理对象（``Inference``），找不到返回 None。
+
+    pyannote 4.x 在 ``SpeakerDiarization.__init__`` 里构建 ``self._segmentation =
+    Inference(self.segmentation, ...)``；``Inference.to(device)`` 会把 ``model`` 与
+    ``conversion`` 一起搬移。3.x 的 ``SpeakerDiarization`` 同样暴露 ``_segmentation``。
+    """
+    seg = getattr(pipeline, "_segmentation", None)
+    if seg is not None and hasattr(seg, "to") and hasattr(seg, "model"):
+        return seg
+    seg = getattr(pipeline, "segmentation", None)
+    if seg is not None and hasattr(seg, "to"):
+        return seg
+    return None
+
+
+def _wrap_lstm_fp16(lstm: torch.nn.LSTM) -> bool:
+    """给单个 ``nn.LSTM`` 打 FP16 输入包装（幂等）。
+
+    NPU 上的 LSTM 要求 FP16 输入：仅当输入张量在 NPU 上时转 fp16 调用原 forward，
+    输出（含 h/c）再转回原 dtype，供后续 FP32 线性层使用；CPU/CUDA 张量原样直通，
+    因此回退 CPU 后包装自动失效。
+    """
+    if getattr(lstm, "_qwen_asr_lstm_fp16", False):
+        return False
+    original_forward = lstm.forward
+
+    def forward(input: Any, hx: Any = None) -> Any:
+        device = getattr(input, "device", None)
+        if device is None or str(device.type) != "npu":
+            return original_forward(input, hx)
+        orig_dtype = input.dtype
+        half_hx = hx
+        if hx is not None:
+            half_hx = tuple(
+                item.to(torch.float16) if isinstance(item, torch.Tensor) else item
+                for item in hx
+            )
+        output, (h_n, c_n) = original_forward(input.to(torch.float16), half_hx)
+        return output.to(orig_dtype), (
+            h_n.to(orig_dtype) if isinstance(h_n, torch.Tensor) else h_n,
+            c_n.to(orig_dtype) if isinstance(c_n, torch.Tensor) else c_n,
+        )
+
+    lstm.forward = forward  # type: ignore[method-assign]
+    lstm._qwen_asr_lstm_fp16 = True
+    return True
+
+
+def _install_lstm_fp16(model: Any) -> int:
+    """给模型内全部 ``nn.LSTM`` 安装 FP16 输入包装，返回新安装数量。"""
+    installed = 0
+    for module in model.modules():
+        if isinstance(module, torch.nn.LSTM) and _wrap_lstm_fp16(module):
+            installed += 1
+    return installed
+
+
 @dataclass(frozen=True)
 class DiarizationSegment:
     """
@@ -137,9 +195,11 @@ class SpeakerDiarizer:
     路径 / URL / base64 / (ndarray, sr) 及其列表）。
     """
 
-    def __init__(self, pipeline: Any, device: Optional[str] = None):
+    def __init__(self, pipeline: Any, device: Optional[str] = None, npu_ops: str = "off"):
         self.pipeline = pipeline
         self.device = device
+        self._npu_ops = str(npu_ops or "off").strip().lower()
+        self._npu_ops_state = "off"
         # pyannote Pipeline 无并发调用安全保证：进程级锁串行化前向，
         # 等待中的调用方仅持 CPU 张量，限制瞬态显存仅一个前向
         self._lock = threading.Lock()
@@ -152,6 +212,7 @@ class SpeakerDiarizer:
         device: Optional[str] = None,
         embedding: str = "wespeaker",
         embedding_model: Optional[str] = None,
+        npu_ops: str = "off",
         **kwargs,
     ) -> "SpeakerDiarizer":
         """
@@ -178,6 +239,10 @@ class SpeakerDiarizer:
                 CAM++ 声纹模型本地目录（``embedding="campplus"`` 时必填，
                 ModelScope ``iic/speech_campplus_sv_zh-cn_16k-common`` 产物，
                 含 ``campplus_cn_common.bin`` / ``config.yaml``）。
+            npu_ops (str):
+                说话人识别 NPU 算子开关：``off``（默认，整条管线按 ``device`` 搬移）或
+                ``pyanet-fp16``（只把 segmentation 搬到 ``device`` 并给 LSTM 打 FP16
+                输入包装，embedding/聚类留 CPU；前向失败自动回退 CPU 并重试一次）。
             **kwargs:
                 其余参数透传 Pipeline.from_pretrained(...)。
 
@@ -216,7 +281,17 @@ class SpeakerDiarizer:
             # 组件替换注入（spec 注入机制 b）：embedding → CAM++，clustering → AHC
             embedder = cls._inject_campplus(pipeline, embedding_model)
 
-        if device is not None and hasattr(pipeline, "to"):
+        npu_ops = str(npu_ops or "off").strip().lower()
+        if npu_ops not in ("off", "pyanet-fp16"):
+            raise ValueError(
+                f"未知的 npu_ops 取值: {npu_ops!r}；可选 off / pyanet-fp16"
+            )
+        npu_ops_state = "off"
+        if device is not None and npu_ops != "off":
+            # 只搬 segmentation：embedding（含 CAM++ 替换）与 PLU/VBx 聚类留 CPU，
+            # 避免 310P 上的算子覆盖问题；失败时保持 CPU 并由状态记录。
+            npu_ops_state = cls._enable_segmentation_npu(pipeline, device)
+        elif device is not None and hasattr(pipeline, "to"):
             # pyannote 4.x 的 Pipeline.to() 严格要求 torch.device 实例（传 str 抛
             # TypeError）；3.x 则两者皆可。统一转 torch.device 兼容两版。
             # 搬移失败（torch_npu 未注册该设备 / pyannote-torchaudio 内部 CUDA 假设 /
@@ -239,11 +314,80 @@ class SpeakerDiarizer:
                     "（/dev/davinci* 等）。"
                 ) from exc
 
-        diarizer = cls(pipeline=pipeline, device=device)
+        diarizer = cls(pipeline=pipeline, device=device, npu_ops=npu_ops)
+        diarizer._npu_ops_state = npu_ops_state
         if embedder is not None:
             # 保留引用：设备归属查询与防 GC（pipeline._embedding 同持引用）
             diarizer._embedding_override = embedder
         return diarizer
+
+    @staticmethod
+    def _enable_segmentation_npu(pipeline: Any, device: Any) -> str:
+        """只把 segmentation 推理对象搬到 NPU 并安装 LSTM FP16 包装。
+
+        embedding（含 CAM++ 替换）与聚类保持 CPU，不调用 ``pipeline.to()``。
+
+        Returns:
+            ``"active"``（搬移成功）或 ``"fallback"``（失败/找不到 segmentation，
+            已确保 segmentation 在 CPU）。
+        """
+        seg = _segmentation_inference(pipeline)
+        if seg is None:
+            logger.warning(
+                "--diarizer-npu-ops 已开启但未找到 segmentation 推理对象，说话人识别保持 cpu"
+            )
+            return "fallback"
+        target = device if isinstance(device, torch.device) else torch.device(str(device))
+        try:
+            model = getattr(seg, "model", None)
+            installed = _install_lstm_fp16(model) if model is not None else 0
+            seg.to(target)
+        except Exception as exc:  # 搬移失败：回到 CPU，交给设备解析后的回退状态
+            logger.warning(
+                "说话人识别 segmentation 搬移到 %s 失败（%s: %s），保持 cpu；"
+                "embedding 与聚类始终留在 cpu",
+                target,
+                type(exc).__name__,
+                exc,
+            )
+            try:
+                seg.to(torch.device("cpu"))
+            except Exception:  # pragma: no cover - 回退本身失败时不再掩盖原始原因
+                pass
+            return "fallback"
+        logger.info(
+            "说话人识别：segmentation 已搬至 %s（pyanet-fp16，包装 %d 个 LSTM）；"
+            "embedding/聚类保持 cpu",
+            target,
+            installed,
+        )
+        return "active"
+
+    def _fallback_segmentation_to_cpu(self, exc: BaseException) -> None:
+        """segmentation 前向失败后把其搬回 CPU，并把状态置为 fallback（一次告警）。"""
+        seg = _segmentation_inference(self.pipeline)
+        if seg is not None:
+            try:
+                seg.to(torch.device("cpu"))
+            except Exception as move_exc:  # pragma: no cover - 极端情况
+                logger.warning(
+                    "segmentation 回退 cpu 失败（%s: %s）, 仍标记 fallback",
+                    type(move_exc).__name__,
+                    move_exc,
+                )
+        try:
+            npu = getattr(torch, "npu", None)
+            if npu is not None and npu.is_available():
+                npu.empty_cache()
+        except Exception:  # pragma: no cover - 缓存回收失败不影响回退
+            pass
+        self._npu_ops_state = "fallback"
+        logger.warning(
+            "说话人识别 segmentation 在 NPU 上执行失败（%s: %s），已回退 cpu；"
+            "本次及后续请求使用 CPU（可用 --diarizer-npu-ops off 关闭上卡）",
+            type(exc).__name__,
+            exc,
+        )
 
     #: AHC 超参（pyannote/speaker-diarization-3.1 官方 config.yaml 调优值；
     #: cosine + centroid 链路，threshold 可被 --diarization-clustering-threshold
@@ -576,6 +720,13 @@ class SpeakerDiarizer:
                 "waveform": torch.from_numpy(wav).float().unsqueeze(0),
                 "sample_rate": SAMPLE_RATE,
             }
-            out = self._run_one(inp, min_speakers, max_speakers)
+            try:
+                out = self._run_one(inp, min_speakers, max_speakers)
+            except Exception as exc:
+                # 只有 NPU 模式需要回退；CPU 模式的异常保持原有语义直接抛出
+                if self._npu_ops_state != "active":
+                    raise
+                self._fallback_segmentation_to_cpu(exc)
+                out = self._run_one(inp, min_speakers, max_speakers)
             results.append(self._to_result(out))
         return results

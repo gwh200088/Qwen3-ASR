@@ -105,6 +105,28 @@ print('deps', vllm.__version__)
 "
 ```
 
+**镜像已包含的 310P 修复（2026-12-09 起）**：
+
+| 修复 | 镜像内标记 |
+|---|---|
+| `--middleware` 点号入口（vLLM 按最后一个 `.` 拆分） | `MIDDLEWARE_TARGET = "qwen_asr.service.ascend_app.QwenAsrMiddleware"` |
+| 对齐器音频特征合并在 310P 走 CPU（一次性日志 + 失败回退 + dtype/device 一致） | `_merge_audio_features` / `_merge_audio_on_cpu` |
+| 310P diarizer 默认 CPU（未显式指定 `--diarizer-device` 时） | `resolve_extension_devices` |
+| `--diarizer-npu-ops {off,pyanet-fp16}`：只搬 segmentation + LSTM FP16 包装 + 失败自动回退 | `_enable_segmentation_npu` |
+
+```bash
+docker run --rm --entrypoint sh qwen3-asr-offline:ascend-310p -c '
+P=$(python3 -c "import importlib.util as u;print(u.find_spec(\"qwen_asr\").submodule_search_locations[0])");
+echo "npu_ops=$(grep -c \"diarizer-npu-ops\" $P/cli/serve.py)";
+echo "seg_npu=$(grep -c \"_enable_segmentation_npu\" $P/inference/qwen3_speaker_diarizer.py)";
+echo "merge=$(grep -c \"_merge_audio_features\" $P/core/transformers_backend/modeling_qwen3_asr.py)"
+'
+# 三行都应为 1
+```
+
+> 整包镜像已包含上述修复，**不再需要** `docker/patch-310p`（该目录仅作历史参考）。
+> 部署后的验证步骤见 `docs/ascend-310p-verification.md`。
+
 ---
 
 ## 3.1 架构必须与主机匹配（x86 镜像不能跑在 arm64 主机）
@@ -336,6 +358,9 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 
 > 与 910B 的关系：310P 专属调整在分支 `explore/ascend-310p` 上维护，通用修复仍落在
 > `explore/ascend-npu-deployment` 并向 310P 分支 cherry-pick，避免两边漂移。
+>
+> 部署后的验证方法（镜像是否最新、对齐/说话人落在 CPU 还是 NPU、日志关键字）见
+> `docs/ascend-310p-verification.md`。
 
 ---
 

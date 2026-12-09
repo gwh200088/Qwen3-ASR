@@ -13,8 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
+import inspect
+import logging
 from dataclasses import dataclass
-from typing import Callable, Optional, Union
+from typing import Any, Callable, Dict, Optional, Union
 
 import numpy as np
 import torch
@@ -45,6 +47,16 @@ from .configuration_qwen3_asr import (
     Qwen3ASRAudioEncoderConfig,
     Qwen3ASRConfig,
     Qwen3ASRThinkerConfig,
+)
+
+logger = logging.getLogger(__name__)
+
+#: ``create_causal_mask`` 的嵌入参数名：4.x 为 ``input_embeds``，5.5 起改名为
+#: ``inputs_embeds``（旧名 deprecated，5.6 将移除），按签名探测以兼容两代。
+_CAUSAL_MASK_EMBEDS_ARG = (
+    "inputs_embeds"
+    if "inputs_embeds" in inspect.signature(create_causal_mask).parameters
+    else "input_embeds"
 )
 
 
@@ -801,26 +813,86 @@ class Qwen3ASRAudioEncoder(Qwen3ASRPreTrainedModel):
         )
 
 
+def _rope_parameters(config: Any) -> Dict[str, Any]:
+    """读取 RoPE 配置字典。
+
+    transformers 5.x 把 ``rope_scaling`` 归一化为 ``rope_parameters``（并在其中放
+    ``rope_type`` / ``rope_theta`` / ``mrope_section`` 等），4.x 仍用 ``rope_scaling``。
+    两者都兼容，取不到时返回空字典（等价于无 scaling 的默认 RoPE）。
+    """
+    params = getattr(config, "rope_parameters", None)
+    if not params:
+        params = getattr(config, "rope_scaling", None)
+    return dict(params or {})
+
+
+def _compute_default_rope_parameters_compat(
+    config: Any,
+    device: Any = None,
+    seq_len: Optional[int] = None,
+    **_: Any,
+):
+    """默认 RoPE（无 scaling）的兼容实现。
+
+    transformers 5.x 起 ``ROPE_INIT_FUNCTIONS`` 只保留带 scaling 的类型
+    （linear/dynamic/yarn/longrope/llama3/proportional），**移除了 ``"default"`` 键**；
+    官方模型改为调用各自的 ``compute_default_rope_parameters``。这里按 5.5.4 官方实现
+    计算：``inv_freq = 1 / (base ** (arange(0, dim, 2) / dim))``，attention factor 恒为 1。
+    """
+    params = _rope_parameters(config)
+    base = params.get("rope_theta") or getattr(config, "rope_theta", 10000.0)
+    head_dim = getattr(config, "head_dim", None)
+    if not head_dim:
+        head_dim = int(config.hidden_size) // int(config.num_attention_heads)
+    dim = int(head_dim)
+    inv_freq = 1.0 / (
+        base
+        ** (
+            torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float)
+            / dim
+        )
+    )
+    return inv_freq, 1.0
+
+
 class Qwen3ASRThinkerTextRotaryEmbedding(nn.Module):
     inv_freq: torch.Tensor  # fix linting for `register_buffer`
 
     def __init__(self, config: Qwen3ASRConfig, device=None):
         super().__init__()
-        if hasattr(config, "rope_scaling") and config.rope_scaling is not None:
-            self.rope_type = config.rope_scaling.get("rope_type", "default")
-        else:
-            self.rope_type = "default"
+        params = _rope_parameters(config)
+        self.rope_type = str(params.get("rope_type") or params.get("type") or "default")
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
 
         self.config = config
-        self.rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type]
+        self.rope_init_fn = ROPE_INIT_FUNCTIONS.get(self.rope_type)
+        if self.rope_init_fn is None:
+            # 5.x：默认 RoPE 不再注册在 ROPE_INIT_FUNCTIONS 里；未知类型同样回退默认，
+            # 避免扩容类型拼写差异直接让服务启动失败。
+            if self.rope_type != "default":
+                logger.warning(
+                    "未知的 RoPE 类型 %r（ROPE_INIT_FUNCTIONS 中不存在），回退默认 RoPE",
+                    self.rope_type,
+                )
+            self.rope_init_fn = _compute_default_rope_parameters_compat
 
         inv_freq, self.attention_scaling = self.rope_init_fn(self.config, device)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.original_inv_freq = self.inv_freq
 
-        self.mrope_section = config.rope_scaling.get("mrope_section", [24, 20, 20])
+        self.mrope_section = list(params.get("mrope_section") or [24, 20, 20])
+
+    @staticmethod
+    def compute_default_rope_parameters(config=None, device=None, seq_len=None, **kwargs):
+        """transformers 5.x 权重初始化钩子要求的静态方法（``rope_type == "default"`` 时调用）。
+
+        5.x 的 ``PreTrainedModel._init_weights`` 会按类名匹配 ``*RotaryEmbedding``，然后用
+        ``module.compute_default_rope_parameters(module.config)`` 重新填充 ``inv_freq`` 与
+        ``original_inv_freq`` 缓冲区；缺少该方法会报
+        ``AttributeError: ... has no attribute 'compute_default_rope_parameters'``。
+        """
+        return _compute_default_rope_parameters_compat(config, device, seq_len, **kwargs)
 
     def apply_interleaved_mrope(self, freqs, mrope_section):
         """Apply interleaved MRoPE to 3D rotary embeddings.
@@ -992,7 +1064,8 @@ class Qwen3ASRThinkerTextModel(Qwen3ASRPreTrainedModel):
 
     def __init__(self, config: Qwen3ASRConfig):
         super().__init__(config)
-        self.padding_idx = config.pad_token_id
+        # transformers 5.x 的 PreTrainedConfig 不再兜底 pad_token_id（4.x 会设为 None）
+        self.padding_idx = getattr(config, "pad_token_id", None)
         self.vocab_size = config.vocab_size
 
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, self.padding_idx)
@@ -1054,7 +1127,7 @@ class Qwen3ASRThinkerTextModel(Qwen3ASRPreTrainedModel):
 
         attention_mask = create_causal_mask(
             config=self.config,
-            input_embeds=inputs_embeds,
+            **{_CAUSAL_MASK_EMBEDS_ARG: inputs_embeds},
             attention_mask=attention_mask,
             cache_position=cache_position,
             past_key_values=past_key_values,
@@ -1114,7 +1187,10 @@ class Qwen3ASRThinkerForConditionalGeneration(Qwen3ASRPreTrainedModelForConditio
             self.lm_head = nn.Linear(config.text_config.hidden_size, config.classify_num, bias=False)
         else:
             self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
-        self.pad_token_id = self.config.pad_token_id if self.config.pad_token_id is not None else -1
+        # transformers 5.x 不再兜底 pad_token_id，缺省按 -1（HF 惯例：无 padding 时忽略）
+        self.pad_token_id = getattr(self.config, "pad_token_id", None)
+        if self.pad_token_id is None:
+            self.pad_token_id = -1
         self.rope_deltas = None
         self.post_init()
 

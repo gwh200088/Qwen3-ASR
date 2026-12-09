@@ -342,7 +342,7 @@ server {
 
 1. 容器内 `npu-smi info` 有设备；`python3 -c "import torch; print(torch.npu.is_available())"` 为 True（**待真机**）。
 2. 启动日志出现：
-   - `扩展注入方式：vLLM --middleware qwen_asr.service.ascend_app:QwenAsrMiddleware`
+   - `扩展注入方式：vLLM --middleware qwen_asr.service.ascend_app.QwenAsrMiddleware`（**点号分隔**；vLLM 0.23 按最后一个 `.` 拆分模块与属性，`module:Class` 会报 `AttributeError`）
    - `设备档位 310p：... max_asr_tokens=512 ...`
    - `QwenAsrMiddleware 就绪`
 3. `GET /health` 200；`GET /health/detail` 含 `deviceProfile`/`deviceVendor`/`asrChunkSeconds`。

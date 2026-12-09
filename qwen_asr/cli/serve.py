@@ -70,8 +70,14 @@ AUTO_GPU_MEMORY_UTILIZATION = "0.70"
 #: 扩展配置环境变量（middleware 无法接收 CLI 参数，经环境变量传递）
 EXT_CONFIG_ENV = "QWEN_ASR_EXT_CONFIG"
 
-#: 扩展中间件入口（vLLM 0.23 公开 `--middleware` 机制：类 → add_middleware）
-MIDDLEWARE_TARGET = "qwen_asr.service.ascend_app:QwenAsrMiddleware"
+#: 扩展中间件入口（vLLM 0.23 公开 `--middleware` 机制：类 → add_middleware）。
+#:
+#: **必须用点号分隔**：vLLM 0.23 的加载逻辑是
+#: ``module_path, object_name = middleware.rsplit(".", 1)`` 再
+#: ``getattr(importlib.import_module(module_path), object_name)``；
+#: 写成 ``module:Class`` 会让 vLLM 把冒号后的整串当作属性名，报
+#: ``AttributeError: module 'qwen_asr.service' has no attribute 'ascend_app:QwenAsrMiddleware'``。
+MIDDLEWARE_TARGET = "qwen_asr.service.ascend_app.QwenAsrMiddleware"
 
 
 # ---------------------------------------------------------------------------

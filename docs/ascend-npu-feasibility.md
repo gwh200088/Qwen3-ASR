@@ -17,7 +17,7 @@
 | 设备抽象 | 新增 `qwen_asr/service/device.py`（npu/cuda/cpu、显存查询、缓存回收、310P/910B/generic profile）；`scheduler`/`extensions`/`middleware`/`serve`/`demo` 全部接入 |
 | 分块/token/dtype | 新增 `--device-profile`、`--asr-chunk-seconds`、`--align-chunk-seconds`、`--max-asr-tokens`、`--aligner-dtype`；310P 默认 120s/4096/512/fp16，910B 默认 180s/8192/4096/bf16 |
 | vLLM 0.23 原生模型 | 删除 `qwen_asr/core/vllm_backend`（自定义模型）与 0.14 `build_app/init_app_state` 钩子；改用 vLLM 原生 Qwen3-ASR（registry 已含 `Qwen3ASRForConditionalGeneration`，另有原生 `Qwen3ASRForcedAlignerForTokenClassification`） |
-| 扩展注入 | 改用 vLLM 0.23 **公开 `--middleware`**（已静态核对 wheel 源码确认存在）：`serve.py` 写 `QWEN_ASR_EXT_CONFIG` + 追加 `--middleware qwen_asr.service.ascend_app:QwenAsrMiddleware`；中间件构造期加载扩展、响应 `/health/detail`、请求期懒解析 engine_client |
+| 扩展注入 | 改用 vLLM 0.23 **公开 `--middleware`**（已静态核对 wheel 源码确认存在）：`serve.py` 写 `QWEN_ASR_EXT_CONFIG` + 追加 `--middleware qwen_asr.service.ascend_app.QwenAsrMiddleware`（**点号分隔**：vLLM 用 `rsplit(".", 1)` 拆模块与属性，`module:Class` 会在真机报 `AttributeError`）；中间件构造期加载扩展、响应 `/health/detail`、请求期懒解析 engine_client |
 | 镜像 | 新增 `docker/Dockerfile-qwen3-asr-ascend`（910B/310P 参数化、离线 wheel、构建期自测）；删除 6 个 CUDA Dockerfile |
 | 清理 | 删除 CUDA 部署文档 3 份；README/examples/调参/热词文档去 CUDA；`pyproject.toml` 移除 `vllm` extra |
 | 静态验证 | `pipeline.self_test()`、`device.self_test()`、9 个设备/profile 单测、serve 参数与 profile 注入/中间件配置静态检查全部通过；Dockerfile 未在昇腾镜像上实际 build |

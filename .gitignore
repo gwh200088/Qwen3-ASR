@@ -30,3 +30,7 @@ env/
 .spec-workflow/
 # CodeBuddy 项目数据（计划/会话等本地产物，不入库）
 .codebuddy/
+
+# 服务器日志与日志截图（含设备号、内网路径等信息，不入库）
+docs/asr*.log
+docs/*.jpg

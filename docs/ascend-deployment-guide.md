@@ -278,8 +278,31 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 | `--audio-chunk-boundary` | `vad` | 分块边界：silero 语音停顿 / `energy` 旧能量法 |
 | `--period-split-rule` | `smart` | ASCII 句点规则（小数/缩写/域名不切） |
 | `--segment-split-mode` | `punctuation` | 标点优先；`hybrid` 加间隙/说话人变化 |
-| `--aligner-device` / `--diarizer-device` | 跟随主设备 | 可设 `npu:1` / `cpu`（不要传 `auto`） |
+| `--aligner-device` / `--diarizer-device` | 跟随主设备 | 可设 `npu:1` / `cpu`；传 `auto` 会被归一为主设备（等价于不传），但底层 `SpeakerDiarizer.from_pretrained(device="auto")` 会抛错，服务侧已归一 |
 | `--api-server-count` | 1 | >1 会被拒绝（每进程重复加载扩展，显存翻倍） |
+
+### 4.4 310P 专属默认与已知限制
+
+310P（Atlas 300I Duo）与 910B 共用一套代码，差异由 `device_profile=310p` 与下列默认行为表达：
+
+| 行为 | 310P 默认 | 说明 |
+|---|---|---|
+| `--diarizer-device` 未显式指定 | **cpu** | pyannote segmentation 的 LSTM/掩码算子在 310P NPU 上会报 `ACL stream synchronize failed, error code:507018`（aicpu exception）；显式传 `npu:0` 仍按用户意图执行，便于后续验证补丁 |
+| 对齐器音频特征合并 | **CPU 合并** | 310P 上 `masked_scatter`/`index_put` 回退 AICPU 并报 `IndexPutV2 aicpu exception`（异步 E39999，请求表面成功但对齐结果不可信）；合并张量约十几 MB，CPU 往返开销可忽略。可用环境变量 `QWEN_ASR_ALIGNER_MERGE_ON_CPU=1/0` 强制开关，`auto`（默认）仅在 310P 上开启 |
+| `--aligner-dtype` | `float16` | 310P 仅支持 FP16 |
+| `--max-model-len` / `--max-num-batched-tokens` | `4096` | 310P 官方上下文上限 |
+| triton-ascend | 不安装 | 310P 不支持；基座里的空 `triton` 目录会被构建期删除 |
+| `npugraph_ex` | 不支持 | vllm-ascend 自动关闭，无需手工配置 |
+
+启动时建议显式固定这两项，日志与 `/health/detail` 的 `devices[].role` 可直接确认落卡：
+
+```bash
+--aligner-device npu:0 \
+--diarizer-device cpu
+```
+
+> 与 910B 的关系：310P 专属调整在分支 `explore/ascend-310p` 上维护，通用修复仍落在
+> `explore/ascend-npu-deployment` 并向 310P 分支 cherry-pick，避免两边漂移。
 
 ---
 

@@ -15,6 +15,7 @@
 import math
 import inspect
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Union
 
@@ -58,6 +59,37 @@ _CAUSAL_MASK_EMBEDS_ARG = (
     if "inputs_embeds" in inspect.signature(create_causal_mask).parameters
     else "input_embeds"
 )
+
+
+def _merge_audio_on_cpu(device: Any) -> bool:
+    """音频特征合并是否改在 CPU 上执行（默认仅在昇腾 310P 上开启）。
+
+    背景：310P 上 ``Tensor.masked_scatter``（布尔掩码写回）会落到 AICPU 的
+    ``IndexPutV2`` kernel 并报 ``aicpu exception``（CANN 以 E39999 Warning 异步上报，
+    Python 层不抛异常，但音频特征可能没有真正合并，对齐结果不可信）。
+
+    策略（环境变量 ``QWEN_ASR_ALIGNER_MERGE_ON_CPU``）：
+
+    - ``1/true/on``：强制 CPU 合并；
+    - ``0/false/off``：强制设备上合并；
+    - 未设置/其它：auto —— 仅当所在设备是 310P 时用 CPU，其余（910B/CUDA/CPU）不变。
+
+    合并张量为 ``[B, T, hidden]``（单块十几 MB），CPU 往返开销可忽略。
+    """
+    raw = os.environ.get("QWEN_ASR_ALIGNER_MERGE_ON_CPU", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if "npu" not in str(device).lower():
+        return False
+    try:
+        npu = getattr(torch, "npu", None)
+        if npu is None or not npu.is_available():
+            return False
+        return "310" in str(npu.get_device_name(npu.current_device()))
+    except Exception:  # pragma: no cover - 驱动异常时保守走设备路径
+        return False
 
 
 def check_model_inputs(*args, **kwargs):
@@ -1307,7 +1339,17 @@ class Qwen3ASRThinkerForConditionalGeneration(Qwen3ASRPreTrainedModelForConditio
             )
             audio_features = audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
             audio_mask = self.get_placeholder_mask(input_ids, inputs_embeds=inputs_embeds)
-            inputs_embeds = inputs_embeds.masked_scatter(audio_mask, audio_features)
+            if _merge_audio_on_cpu(inputs_embeds.device):
+                # 310P：NPU 的 masked_scatter/index_put 走 AICPU 并 fault，
+                # 改为 CPU 合并后搬回（张量小，开销可忽略）
+                device = inputs_embeds.device
+                embeds_cpu = inputs_embeds.to("cpu")
+                merged = embeds_cpu.masked_scatter(
+                    audio_mask.to("cpu"), audio_features.to("cpu", dtype=embeds_cpu.dtype)
+                )
+                inputs_embeds = merged.to(device)
+            else:
+                inputs_embeds = inputs_embeds.masked_scatter(audio_mask, audio_features)
 
         if feature_attention_mask is not None:
             audio_feature_lengths = torch.sum(feature_attention_mask, dim=1)

@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .device import (
     DeviceProfile,
+    device_vendor,
     normalize_device,
     primary_device,
     resolve_profile,
@@ -49,6 +50,7 @@ from .scheduler import (
 __all__ = [
     "VLLM_PRIMARY_DEVICE",
     "vllm_primary_device",
+    "resolve_extension_devices",
     "ExtensionState",
     "load_extensions",
     "should_inject_gmu",
@@ -65,6 +67,37 @@ def vllm_primary_device() -> str:
 
 #: 兼容别名：导入时探测一次；运行期判定请用 :func:`vllm_primary_device`
 VLLM_PRIMARY_DEVICE = vllm_primary_device()
+
+
+def resolve_extension_devices(
+    profile_name: str,
+    aligner_device: Optional[str],
+    diarizer_device: Optional[str],
+    primary: str,
+) -> Tuple[str, str]:
+    """解析对齐/说话人设备：未显式指定时跟随主设备，310P 上 diarizer 默认回退 CPU。
+
+    310P 的 pyannote segmentation（SincNet + 4×BiLSTM）在 NPU 上会触发
+    ``ACL stream synchronize failed, error code:507018``（AICPU exception，
+    实测于 2026-12-09），因此 ``--diarizer-device`` 未显式指定时默认用 cpu 并告警；
+    显式传 ``npu:*`` 仍按用户意图执行（便于后续验证 LSTM FP16 补丁）。
+    """
+    explicit_aligner = str(aligner_device or "").strip()
+    explicit_diarizer = str(diarizer_device or "").strip()
+    aligner = normalize_device(explicit_aligner or primary)
+    diarizer = normalize_device(explicit_diarizer or primary)
+    if (
+        not explicit_diarizer
+        and str(profile_name or "").strip().lower() == "310p"
+        and device_vendor(diarizer) == "npu"
+    ):
+        logger.warning(
+            "设备档位 310p 且未显式指定 --diarizer-device：pyannote 的 LSTM/掩码算子在 "
+            "310P NPU 上会触发 ACL 507018（aicpu exception），已自动改用 cpu；"
+            "如需上卡请显式传 --diarizer-device npu:0。"
+        )
+        diarizer = "cpu"
+    return aligner, diarizer
 
 
 @dataclass
@@ -497,14 +530,14 @@ def load_extensions(
 
     aligner_name = str(getattr(ext_args, "forced_aligner", "") or "").strip()
     diarizer_name = str(getattr(ext_args, "diarizer", "") or "").strip()
-    aligner_device = normalize_device(
-        str(getattr(ext_args, "aligner_device", "") or vllm_primary_device())
-    )
-    diarizer_device = normalize_device(
-        str(getattr(ext_args, "diarizer_device", "") or vllm_primary_device())
-    )
     vllm_primary = normalize_device(
         str(getattr(ext_args, "vllm_primary_device", "") or vllm_primary_device())
+    )
+    aligner_device, diarizer_device = resolve_extension_devices(
+        profile.name,
+        getattr(ext_args, "aligner_device", ""),
+        getattr(ext_args, "diarizer_device", ""),
+        vllm_primary,
     )
 
     aligner = None

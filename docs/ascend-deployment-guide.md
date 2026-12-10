@@ -310,7 +310,7 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 
 | 行为 | 310P 默认 | 说明 |
 |---|---|---|
-| `--diarizer-device` 未显式指定 | **cpu** | pyannote segmentation 的 LSTM/掩码算子在 310P NPU 上会报 `ACL stream synchronize failed, error code:507018`（aicpu exception）；显式传 `npu:0` 仍按用户意图执行，便于后续验证补丁 |
+| `--diarizer-device` 未显式指定 | **cpu** | 310P 的 `nn.LSTM` 要求 **FP32** 输入（实测 `ValueError: input must have the type torch.float32, got type torch.float16`），而 `pyanet-fp16` 是 910B 经验（LSTM 要 FP16），310P 上开启只会回退 CPU；显式 `npu:0` 仍按用户意图执行并打 WARNING |
 | 对齐器音频特征合并 | **CPU 合并** | 310P 上 `masked_scatter`/`index_put` 回退 AICPU 并报 `IndexPutV2 aicpu exception`（异步 E39999，请求表面成功但对齐结果不可信）；合并张量约十几 MB，CPU 往返开销可忽略。可用环境变量 `QWEN_ASR_ALIGNER_MERGE_ON_CPU=1/0` 强制开关，`auto`（默认）仅在 310P 上开启 |
 | `--aligner-dtype` | `float16` | 310P 仅支持 FP16 |
 | `--max-model-len` / `--max-num-batched-tokens` | `4096` | 310P 官方上下文上限 |
@@ -319,35 +319,43 @@ docker run -d --name qwen3-asr --restart unless-stopped \
 
 #### 4.4.1 说话人识别尝试上卡（`--diarizer-npu-ops`）
 
-默认 `off`（整条 pyannote 管线跟随 `--diarizer-device`）。开启 `pyanet-fp16` 时：
+默认 `off`（整条 pyannote 管线跟随 `--diarizer-device`）。两种上卡模式都只把
+**segmentation** 搬到 NPU；**embedding（含 CAM++）与 PLU/VBx 聚类留在 CPU**，不调用
+`pipeline.to()`；搬移或前向失败自动回退 CPU 并重试一次（`diarizer_npu_ops_state=fallback`，
+只告警一次）。
 
-- 只把 **segmentation** 搬到 NPU，并给其内部所有 `nn.LSTM` 安装 FP16 输入包装
-  （NPU 张量 fp16 进、fp32 出；CPU 张量原样直通）；
-- **embedding（含 CAM++）与 PLU/VBx 聚类留在 CPU**，不调用 `pipeline.to()`；
-- 未显式指定 `--diarizer-device` 时默认使用主设备（`npu:0`）；
-- 搬移或前向失败自动回退 CPU 并重试一次，`ExtensionState.diarizer_npu_ops_state`
-  记为 `fallback`，只告警一次；后续请求直接走 CPU。
+| 模式 | LSTM 处理 | 适用 |
+|---|---|---|
+| `pyanet-fp16` | 安装 FP16 输入包装（fp16 进、fp32 出） | **910B**（社区验证：5s 音频分割 0.464s→0.017s，相对误差 0.247%） |
+| `pyanet-fp32` | 不包装，权重/输入保持 FP32 | **310P**（实验性；310P 的 LSTM 实测要求 FP32，fp16 会 `ValueError`） |
+
+910B：
 
 ```bash
---diarizer-npu-ops pyanet-fp16 \
---diarizer-device npu:0
+--diarizer-npu-ops pyanet-fp16 --diarizer-device npu:0
 ```
 
-启动日志期望：
+310P（实验性，需真机验证算子与精度）：
+
+```bash
+--diarizer-npu-ops pyanet-fp32 --diarizer-device npu:1
+```
+
+启动日志：
 
 ```text
-说话人识别：segmentation 已搬至 npu:0（pyanet-fp16，包装 N 个 LSTM）；embedding/聚类保持 cpu
+pyanet-fp16 → 说话人识别：segmentation 已搬至 npu:0（pyanet-fp16，包装 N 个 LSTM）；embedding/聚类保持 cpu
+pyanet-fp32 → 说话人识别：segmentation 已搬至 npu:1（pyanet-fp32，保持 fp32（不包装 LSTM））；embedding/聚类保持 cpu
 ```
 
 失败时：
 
 ```text
-说话人识别 segmentation 在 NPU 上执行失败（RuntimeError: ACL stream synchronize failed...），已回退 cpu；...
+说话人识别 segmentation 在 NPU 上执行失败（...），已回退 cpu；...
 ```
 
-> 该路径只在 910B 社区适配中验证过（分割网络 5s 音频 0.464s→0.017s、相对误差 0.247%、
-> 余弦 0.999999）；**310P 尚未验证**。310P 是否支持 LSTM FP16 需真机确认，失败会自动回退
-> CPU、不影响请求可用性。
+**310P 通过标准（29s 音频）**：segmentation 阶段耗时低于 CPU、说话人数/边界与 CPU 一致、
+无 `507018`；不达标保持 `--diarizer-npu-ops off`。310P 的 FP32 算力弱于 FP16，上卡不保证更快。
 
 启动时建议显式固定这两项，日志与 `/health/detail` 的 `devices[].role` 可直接确认落卡：
 

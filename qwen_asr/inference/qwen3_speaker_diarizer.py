@@ -240,9 +240,16 @@ class SpeakerDiarizer:
                 ModelScope ``iic/speech_campplus_sv_zh-cn_16k-common`` 产物，
                 含 ``campplus_cn_common.bin`` / ``config.yaml``）。
             npu_ops (str):
-                说话人识别 NPU 算子开关：``off``（默认，整条管线按 ``device`` 搬移）或
-                ``pyanet-fp16``（只把 segmentation 搬到 ``device`` 并给 LSTM 打 FP16
-                输入包装，embedding/聚类留 CPU；前向失败自动回退 CPU 并重试一次）。
+                说话人识别 NPU 算子开关：
+
+                - ``off``（默认）：整条管线按 ``device`` 搬移；
+                - ``pyanet-fp16``：只把 segmentation 搬到 ``device`` 并给 LSTM 打 FP16
+                  输入包装（**910B** 的规则；310P 的 LSTM 要求 FP32，会回退）；
+                - ``pyanet-fp32``：只把 segmentation 搬到 ``device``，保持 FP32、不包装
+                  LSTM（**310P** 适用，实验性）。
+
+                三者均把 embedding（含 CAM++）与聚类留 CPU；前向失败自动回退 CPU
+                并重试一次。
             **kwargs:
                 其余参数透传 Pipeline.from_pretrained(...)。
 
@@ -282,15 +289,15 @@ class SpeakerDiarizer:
             embedder = cls._inject_campplus(pipeline, embedding_model)
 
         npu_ops = str(npu_ops or "off").strip().lower()
-        if npu_ops not in ("off", "pyanet-fp16"):
+        if npu_ops not in ("off", "pyanet-fp16", "pyanet-fp32"):
             raise ValueError(
-                f"未知的 npu_ops 取值: {npu_ops!r}；可选 off / pyanet-fp16"
+                f"未知的 npu_ops 取值: {npu_ops!r}；可选 off / pyanet-fp16 / pyanet-fp32"
             )
         npu_ops_state = "off"
         if device is not None and npu_ops != "off":
             # 只搬 segmentation：embedding（含 CAM++ 替换）与 PLU/VBx 聚类留 CPU，
             # 避免 310P 上的算子覆盖问题；失败时保持 CPU 并由状态记录。
-            npu_ops_state = cls._enable_segmentation_npu(pipeline, device)
+            npu_ops_state = cls._enable_segmentation_npu(pipeline, device, npu_ops)
         elif device is not None and hasattr(pipeline, "to"):
             # pyannote 4.x 的 Pipeline.to() 严格要求 torch.device 实例（传 str 抛
             # TypeError）；3.x 则两者皆可。统一转 torch.device 兼容两版。
@@ -322,8 +329,13 @@ class SpeakerDiarizer:
         return diarizer
 
     @staticmethod
-    def _enable_segmentation_npu(pipeline: Any, device: Any) -> str:
-        """只把 segmentation 推理对象搬到 NPU 并安装 LSTM FP16 包装。
+    def _enable_segmentation_npu(
+        pipeline: Any, device: Any, npu_ops: str = "pyanet-fp16"
+    ) -> str:
+        """只把 segmentation 推理对象搬到 NPU；按模式决定是否安装 LSTM FP16 包装。
+
+        - ``pyanet-fp16``：910B 规则，NPU 的 LSTM 要求 FP16 输入 → 安装包装；
+        - ``pyanet-fp32``：310P 规则（实测 LSTM 要求 FP32）→ **不包装**，保持 FP32。
 
         embedding（含 CAM++ 替换）与聚类保持 CPU，不调用 ``pipeline.to()``。
 
@@ -331,6 +343,7 @@ class SpeakerDiarizer:
             ``"active"``（搬移成功）或 ``"fallback"``（失败/找不到 segmentation，
             已确保 segmentation 在 CPU）。
         """
+        mode = str(npu_ops or "pyanet-fp16").strip().lower()
         seg = _segmentation_inference(pipeline)
         if seg is None:
             logger.warning(
@@ -339,8 +352,10 @@ class SpeakerDiarizer:
             return "fallback"
         target = device if isinstance(device, torch.device) else torch.device(str(device))
         try:
-            model = getattr(seg, "model", None)
-            installed = _install_lstm_fp16(model) if model is not None else 0
+            installed = 0
+            if mode == "pyanet-fp16":
+                model = getattr(seg, "model", None)
+                installed = _install_lstm_fp16(model) if model is not None else 0
             seg.to(target)
         except Exception as exc:  # 搬移失败：回到 CPU，交给设备解析后的回退状态
             logger.warning(
@@ -355,11 +370,14 @@ class SpeakerDiarizer:
             except Exception:  # pragma: no cover - 回退本身失败时不再掩盖原始原因
                 pass
             return "fallback"
+        if mode == "pyanet-fp16":
+            detail = f"pyanet-fp16，包装 {installed} 个 LSTM"
+        else:
+            detail = "pyanet-fp32，保持 fp32（不包装 LSTM）"
         logger.info(
-            "说话人识别：segmentation 已搬至 %s（pyanet-fp16，包装 %d 个 LSTM）；"
-            "embedding/聚类保持 cpu",
+            "说话人识别：segmentation 已搬至 %s（%s）；embedding/聚类保持 cpu",
             target,
-            installed,
+            detail,
         )
         return "active"
 

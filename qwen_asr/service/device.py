@@ -35,7 +35,7 @@
 import logging
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 __all__ = [
     "VENDOR_NPU",
@@ -223,8 +223,14 @@ def mem_get_info(name: Optional[str]) -> Optional[Tuple[int, int]]:
         return None
 
 
-def empty_cache() -> None:
-    """归还当前厂商的缓存分配器空闲块；不可用时静默跳过。"""
+def empty_cache(devices: Optional[Iterable[str]] = None) -> None:
+    """归还缓存分配器空闲块；``devices`` 为空时只清当前设备。
+
+    ``torch_npu.empty_cache()`` 不接受设备参数（与 ``torch.cuda`` 一致），多设备
+    场景（如 vLLM 在 npu:0、对齐器在 npu:1）需要临时切到目标设备清理再恢复，
+    否则 npu:1 的缓存块不会归还驱动，调度器按空闲显存判断时会把后续任务误判
+    为"显存不足"。清理失败不影响主流程。
+    """
     vendor = detect_vendor()
     if vendor == VENDOR_CPU:
         return
@@ -233,10 +239,38 @@ def empty_cache() -> None:
     empty = getattr(target, "empty_cache", None) if target is not None else None
     if not callable(empty):
         return
+
+    indices: List[int] = []
+    for name in devices or ():
+        if device_vendor(name) != vendor:
+            continue
+        index = device_index(name)
+        if index is not None and index not in indices:
+            indices.append(index)
+
+    if not indices:
+        try:
+            empty()
+        except Exception:  # pragma: no cover - 释放失败不影响主流程
+            logger.debug("%s.empty_cache 失败", vendor, exc_info=True)
+        return
+
     try:
-        empty()
-    except Exception:  # pragma: no cover - 释放失败不影响主流程
-        logger.debug("%s.empty_cache 失败", vendor, exc_info=True)
+        original = target.current_device() if hasattr(target, "current_device") else None
+    except Exception:  # pragma: no cover - 驱动异常时按临时切换处理
+        original = None
+    for index in indices:
+        try:
+            if hasattr(target, "set_device"):
+                target.set_device(index)
+            empty()
+        except Exception:  # pragma: no cover - 释放失败不影响主流程
+            logger.debug("%s.empty_cache 失败（index=%s）", vendor, index, exc_info=True)
+    if original is not None:
+        try:
+            target.set_device(original)
+        except Exception:  # pragma: no cover - 恢复失败不影响主流程
+            logger.debug("%s.set_device 恢复失败（index=%s）", vendor, original, exc_info=True)
 
 
 # ---------------------------------------------------------------------------

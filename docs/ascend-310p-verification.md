@@ -120,7 +120,7 @@ vLLM 初始化后可能过滤 `qwen_asr.*` 的 INFO；重启时加一个环境�
 然后：
 
 ```bash
-docker logs qwen3-asr 2>&1 | grep -E "对齐器就绪|加载说话人识别扩展|segmentation 已搬至|已回退 cpu|音频特征合并"
+docker logs qwen3-asr 2>&1 | grep -E "对齐器就绪|加载说话人识别扩展|segmentation 已搬至|已回退 cpu|音频特征合并|阶段耗时|阶段汇总"
 ```
 
 | 日志 | 结论 |
@@ -130,6 +130,15 @@ docker logs qwen3-asr 2>&1 | grep -E "对齐器就绪|加载说话人识别扩�
 | `说话人识别：segmentation 已搬至 npu:0（pyanet-fp16，包装 N 个 LSTM）；embedding/聚类保持 cpu` | 说话人 segmentation 上卡成功 |
 | `说话人识别 segmentation 在 NPU 上执行失败（...），已回退 cpu` | 上卡失败，自动回退 CPU（后续请求直接 CPU） |
 | `音频特征合并在 CPU 执行（规避 310P 的 IndexPut AICPU fault）: device=npu:0` | 对齐合并兜底生效（每个设备只打一次） |
+
+**每次请求的阶段设备与耗时**（segment 模式，ASR/对齐与说话人并行）：
+
+| 日志 | 结论 |
+|---|---|
+| `segment 阶段耗时：ASR device=npu:0 分块=3 用时=1234 ms；对齐 device=npu:0 用时=567 ms` | ASR 与对齐各自的实际设备、分块数与耗时 |
+| `segment 阶段耗时：说话人识别 device=cpu npu_ops=off state=off 用时=890 ms` | 说话人实际设备、开关与状态、耗时；`pyanet-fp16` 生效时显示 `npu:0(segmentation)+cpu(embedding/clustering)`，回退后显示 `cpu(fallback)` |
+| `segment 阶段汇总：排队准入=12 ms；ASR+对齐与说话人并行；请求总耗时=3456 ms（device_profile=310p）` | 排队等待与请求总耗时 |
+| `标准模式阶段耗时：ASR device=npu:0 分块=2 用时=2100 ms` | 标准转写（无时间戳）的 ASR 耗时 |
 
 若这些行完全缺失：说明 `qwen_asr.*` 日志被过滤（不影响功能），按上面加环境变量重启。
 

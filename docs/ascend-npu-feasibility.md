@@ -88,6 +88,7 @@ Dockerfile / 仓库代码中处理：
 | 6 | 910B 基座 `v0.23.0.post1` 也是多架构，实测 arm64 变体为 **torch 2.10.0+cpu / transformers 5.5.4 / vllm 0.23.0 / vllm_ascend 0.23.0.post1 / numpy 1.26.4**，与 310P 基座同构 | 同一 Dockerfile 可同时服务两代硬件（`TARGET=910b`），torchcodec 版本无需改（默认 `0.10.*`） | 已交叉构建 `qwen3-asr-offline:ascend-910b-arm64` 并导出 tar；部署手册新增 §3.2 产物导出/加载，离线手册 §4.1b 泛化为 310P/910B 通用 |
 | 7 | 310P 对齐器 `masked_scatter` 触发 `IndexPutV2` AICPU fault（CANN 以 E39999 异步上报，请求仍 200，但对齐结果不可信）；pyannote segmentation 在 310P NPU 上直接 `ACL 507018`（请求 500） | 对齐需要绕开掩码写回；说话人识别不能整条管线放 310P NPU | 对齐器 310P 改 CPU 合并（一次性 INFO + 失败回退设备路径 + dtype/device 一致性）；diarizer 310P 默认 CPU，新增 `--diarizer-npu-ops pyanet-fp16` 只搬 segmentation 并给 LSTM 打 FP16 包装，失败自动回退 CPU 重试（310P 未验证，默认 off） |
 | 8 | 进一步排查发现 **vLLM 0.23 自身的 Qwen3-ASR** 也用布尔掩码写回合并音频特征（`vllm/model_executor/models/utils.py:491` 的 `inputs_embeds[is_multimodal] = ...`），该路径在 engine 进程内 | 即使对齐器/说话人已改 CPU，engine 侧仍可能打印 `IndexPutV2` / `E39999` 异步告警 | 请求 200 且转写/时间戳正确时按"异步告警"处理；本仓补丁只覆盖对齐器与 diarizer，engine 侧需等 vllm-ascend 修复或路由开关 |
+| 9 | 310P 与 910B 的 **NPU LSTM dtype 要求相反**：310P 实测要求 FP32（FP16 输入报 `ValueError: input must have the type torch.float32`），910B 社区方案要求 FP16 | 现有 `pyanet-fp16` 在 310P 必失败并回退 CPU；不能照搬 910B 经验 | 新增 `--diarizer-npu-ops pyanet-fp32`（只搬 segmentation、保持 FP32、不装 LSTM 包装、失败自动回退）；310P 默认仍 `off`，`pyanet-fp32` 标注实验性，需真机验证算子覆盖与精度 |
 
 构建结果（310P，无驱动）：`[guard] OK 基座关键依赖未被改动`、`[deps] 移除空的 triton 命名空间目录`、
 `[verify] torch 2.10.0+cpu | torchcodec 0.10.0`、`[verify] backend import ok on transformers 5.5.4`、

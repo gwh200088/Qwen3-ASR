@@ -61,7 +61,12 @@ from ..inference.utils import (
     parse_asr_output,
     split_audio_into_chunks,
 )
-from .extensions import ExtensionState, budget_devices
+from .extensions import (
+    ExtensionState,
+    budget_devices,
+    diarizer_npu_ops_state,
+    vllm_primary_device,
+)
 from .pipeline import build_segment_response, language_name_to_code, resolve_language_name
 from .scheduler import SchedulerAdmissionTimeout, estimate_task_need_mb
 
@@ -549,6 +554,27 @@ def _align_batch(ext: ExtensionState, batch: List[Tuple[Any, str, str, float]]) 
     return [offset_align_result(r, off) for r, (_, _, _, off) in zip(results, batch)]
 
 
+def _stage_device(device: Any) -> str:
+    """阶段设备标签（``npu:0`` / ``cuda:0`` / ``cpu``）。"""
+    return str(device or "cpu")
+
+
+def _diarizer_stage_device(ext: ExtensionState) -> str:
+    """说话人阶段实际执行设备描述（``pyanet-fp16`` 只把 segmentation 放设备上）。
+
+    - ``active``：segmentation 在 NPU，embedding（含 CAM++）与聚类仍在 cpu；
+    - ``fallback``：上卡失败后整体已回退 cpu；
+    - ``off``：整条 pyannote 管线跟随 ``--diarizer-device``。
+    """
+    state = diarizer_npu_ops_state(ext)
+    device = str(getattr(ext, "diarizer_device", None) or "cpu")
+    if state == "fallback":
+        return "cpu(fallback)"
+    if state == "active":
+        return f"{device}(segmentation)+cpu(embedding/clustering)"
+    return device
+
+
 def _run_asr_align(
     ext: ExtensionState,
     wav: Any,
@@ -601,6 +627,7 @@ def _run_asr_align(
         force_language,
         mode=str(getattr(ext, "asr_prompt_mode", "auto") or "auto"),
     )
+    asr_started = time.perf_counter()
     futures = []
     for cwav, _offset in chunks:
         futures.append(
@@ -622,6 +649,8 @@ def _run_asr_align(
         for future in futures:
             future.cancel()
         raise
+
+    asr_ms = (time.perf_counter() - asr_started) * 1000.0
 
     # 块文本拼接：英文/中英混排的块边界补一个空格（避免 wordnext / .The 粘连）；
     # chunk_offsets 为各块在 full_text 中的起始字符下标（已计入补入的空格），
@@ -679,6 +708,7 @@ def _run_asr_align(
             )
         batch = []
 
+    align_started = time.perf_counter()
     for idx, item in enumerate(per_chunk):
         if _cancelled():
             raise RuntimeError("客户端已断开，中止后续对齐处理")
@@ -690,6 +720,14 @@ def _run_asr_align(
     _flush_align_batch()
 
     merged = merge_align_results([r for r in aligned if r is not None])
+    logger.info(
+        "segment 阶段耗时：ASR device=%s 分块=%d 用时=%.0f ms；对齐 device=%s 用时=%.0f ms",
+        _stage_device(vllm_primary_device()),
+        len(chunks),
+        asr_ms,
+        _stage_device(getattr(ext, "aligner_device", None)),
+        (time.perf_counter() - align_started) * 1000.0,
+    )
     # 覆盖率双保险（Change 2）：merged 非空时检查每个非空文本块是否被覆盖。
     # 已知局限（防御性校验）：前一块幻觉超长 end_time 跨入本块会误判覆盖，
     # 理论上不应发生；空 items 块由 Change 1 兜底（不产生幻觉时间戳）。
@@ -746,15 +784,28 @@ def _run_asr_align(
 
 
 def _run_diarize(ext: ExtensionState, wav: Any, min_speakers: Optional[int], max_speakers: Optional[int]) -> List[Any]:
-    """segment 模式线程体：整段音频一次 diarization（SpeakerDiarizer 内部自带锁）。"""
-    return ext.diarizer.diarize(
-        (wav, SAMPLE_RATE),
-        min_speakers=min_speakers,
-        max_speakers=max_speakers,
-    )
+    """segment 模式线程体：整段音频一次 diarization（SpeakerDiarizer 内部自带锁）。
+
+    结束（成功或异常）都打印一次阶段日志：实际设备、npu_ops 开关/状态、耗时。
+    """
+    diar_started = time.perf_counter()
+    try:
+        return ext.diarizer.diarize(
+            (wav, SAMPLE_RATE),
+            min_speakers=min_speakers,
+            max_speakers=max_speakers,
+        )
+    finally:
+        logger.info(
+            "segment 阶段耗时：说话人识别 device=%s npu_ops=%s state=%s 用时=%.0f ms",
+            _diarizer_stage_device(ext),
+            str(getattr(ext, "diarizer_npu_ops", "off") or "off"),
+            diarizer_npu_ops_state(ext),
+            (time.perf_counter() - diar_started) * 1000.0,
+        )
 
 
-def _release_device_cache() -> None:
+def _release_device_cache(devices: Optional[List[str]] = None) -> None:
     """归还 PyTorch 缓存分配器保留的空闲显存块（仅本进程的扩展侧分配）。
 
     对齐/说话人前向结束后，缓存分配器会把空闲块留在自己手里不归还驱动，
@@ -763,9 +814,13 @@ def _release_device_cache() -> None:
     空闲块实际可复用，并非真被占满）。任务收尾（含异常路径）显式
     ``empty_cache`` 让队首重准入看到真实空闲显存；模型权重等在用块不受
     影响，vLLM 引擎进程的显存池也不受影响（独立进程独立分配器）。
+
+    ``devices`` 为扩展实际使用的设备（对齐器/说话人，可能跨 die）；显式传入后
+    逐个设备清理——``torch.npu.empty_cache()`` 只作用于当前设备，只清 npu:0 会让
+    npu:1 的缓存块滞留，调度器随后误判空闲显存不足。
     """
     # 按运行时厂商分派（npu → torch.npu.empty_cache / cuda → torch.cuda.empty_cache）
-    empty_cache()
+    empty_cache(devices)
 
 
 def _parse_optional_int(value: Any) -> Optional[int]:
@@ -1083,7 +1138,14 @@ class TranscriptionsMiddleware:
             async with semaphore:
                 return await engine_generate(ext, prompt, cwav, alt_prompt)
 
+        asr_started = time.perf_counter()
         raw_outputs = await asyncio.gather(*[_one(cwav) for cwav, _ in chunks])
+        logger.info(
+            "标准模式阶段耗时：ASR device=%s 分块=%d 用时=%.0f ms",
+            _stage_device(vllm_primary_device()),
+            len(chunks),
+            (time.perf_counter() - asr_started) * 1000.0,
+        )
         langs: List[str] = []
         texts: List[str] = []
         for raw in raw_outputs:
@@ -1138,8 +1200,10 @@ class TranscriptionsMiddleware:
         # 调度许可：排队等待期间被取消时由 slot 的取消语义清理排队位；
         # 任务任意阶段异常由 slot 的 try/finally 保证许可必然释放；
         # 排队超时（SchedulerAdmissionTimeout）映射为 503，避免请求永久挂起
+        admit_started = time.perf_counter()
         try:
             async with ext.scheduler.slot(need_mb):
+                admit_ms = (time.perf_counter() - admit_started) * 1000.0
                 # 任务内阶段并行：diarization 不依赖 ASR/对齐结果，两线程同时执行；
                 # return_exceptions=True 等待双方落定后再抛首个异常，避免孤儿线程
                 try:
@@ -1154,7 +1218,9 @@ class TranscriptionsMiddleware:
                     # 归还缓存分配器保留的空闲显存块：必须在 slot 释放前执行
                     # （slot 退出会立即触发队首重准入，晚于此则下一个排队任务
                     # 仍按偏低的空闲显存误判而继续滞留队列）
-                    await asyncio.to_thread(_release_device_cache)
+                    await asyncio.to_thread(
+                        _release_device_cache, list(budget_devices(ext))
+                    )
         except SchedulerAdmissionTimeout as exc:
             logger.warning("segment 请求排队超时，返回 503：%s", exc)
             await self._send_error(send, 503, str(exc), "service_unavailable")
@@ -1167,6 +1233,13 @@ class TranscriptionsMiddleware:
         align_items = list(merged_align.items) if merged_align is not None else []
         diar_segments = diar_results[0].segments if diar_results else []
         process_time = time.perf_counter() - start  # 含排队等待
+        logger.info(
+            "segment 阶段汇总：排队准入=%.0f ms；ASR+对齐与说话人并行；"
+            "请求总耗时=%.0f ms（device_profile=%s）",
+            admit_ms,
+            process_time * 1000.0,
+            getattr(ext, "device_profile", "?"),
+        )
         response = build_segment_response(
             align_items,
             diar_segments,

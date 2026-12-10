@@ -40,12 +40,42 @@ from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
 from .device import detection_report, device_vendor, primary_device, resolve_profile
-from .extensions import ExtensionState, load_extensions
+from .extensions import ExtensionState, diarizer_npu_ops_state, load_extensions
 from .middleware import TranscriptionsMiddleware, _send_json
 
 __all__ = ["EXT_CONFIG_ENV", "QwenAsrMiddleware", "load_extension_config"]
 
 logger = logging.getLogger(__name__)
+
+#: 服务日志格式（与 vLLM 的 vllm logger 并列输出）
+_PACKAGE_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+
+
+def _ensure_package_logging() -> None:
+    """给 ``qwen_asr`` 包挂独立 handler，避免 INFO 被 vLLM 的日志配置吞掉。
+
+    vLLM 0.23 的 ``dictConfig`` 只配置 ``vllm`` logger（``propagate=False``），
+    **不配置 root**；因此 ``qwen_asr.*`` 的 INFO 会落到未配置的 root 上被丢弃
+    （此前真机日志里看不到 ``QwenAsrMiddleware 就绪``/阶段耗时）。
+    这里在包级挂一个 stderr handler 并显式设置级别，且停止向 root 传播：
+
+    - 级别由 ``QWEN_ASR_LOG_LEVEL`` 控制（默认 ``INFO``，排障可设 ``DEBUG``）；
+    - 幂等：重复 import 不会叠加 handler。
+    """
+    package = logging.getLogger("qwen_asr")
+    if getattr(package, "_qwen_asr_handler", None) is not None:
+        return
+    level_name = os.environ.get("QWEN_ASR_LOG_LEVEL", "INFO").strip().upper()
+    package.setLevel(getattr(logging, level_name, logging.INFO))
+    handler = logging.StreamHandler()
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(logging.Formatter(_PACKAGE_LOG_FORMAT))
+    package.addHandler(handler)
+    package.propagate = False
+    package._qwen_asr_handler = handler
+
+
+_ensure_package_logging()
 
 #: serve.py 写入、middleware 构造期读取的扩展配置环境变量
 EXT_CONFIG_ENV = "QWEN_ASR_EXT_CONFIG"
@@ -89,6 +119,10 @@ def _health_payload(ext: ExtensionState) -> Dict[str, Any]:
         "alignChunkSeconds": ext.align_chunk_seconds,
         "maxAsrTokens": ext.max_asr_tokens,
         "alignerDtype": ext.aligner_dtype,
+        "alignerDevice": ext.aligner_device,
+        "diarizerDevice": ext.diarizer_device,
+        "diarizerNpuOps": ext.diarizer_npu_ops,
+        "diarizerNpuOpsState": diarizer_npu_ops_state(ext),
         "maxModelLen": ext.max_model_len,
         "maxNumBatchedTokens": ext.max_num_batched_tokens,
     }

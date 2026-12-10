@@ -51,6 +51,7 @@ __all__ = [
     "VLLM_PRIMARY_DEVICE",
     "vllm_primary_device",
     "resolve_extension_devices",
+    "diarizer_npu_ops_state",
     "ExtensionState",
     "load_extensions",
     "should_inject_gmu",
@@ -90,7 +91,22 @@ def resolve_extension_devices(
     explicit_diarizer = str(diarizer_device or "").strip()
     aligner = normalize_device(explicit_aligner or primary)
     diarizer = normalize_device(explicit_diarizer or primary)
-    npu_ops_enabled = str(npu_ops or "off").strip().lower() != "off"
+    npu_ops_value = str(npu_ops or "off").strip().lower()
+    npu_ops_enabled = npu_ops_value != "off"
+    if npu_ops_enabled and str(profile_name or "").strip().lower() == "310p":
+        if npu_ops_value == "pyanet-fp16":
+            logger.warning(
+                "设备档位 310p 上 pyannote segmentation 的 LSTM 要求 FP32 输入"
+                "（实测输入 FP16 会报 ValueError: input must have the type torch.float32），"
+                "--diarizer-npu-ops=pyanet-fp16 仅适用于 910B；310P 应改用 "
+                "--diarizer-npu-ops pyanet-fp32（实验性）或保持 off。"
+            )
+        else:
+            logger.info(
+                "设备档位 310p 启用 --diarizer-npu-ops=%s（实验性）：只搬 segmentation、"
+                "LSTM 保持 FP32；算子覆盖与精度需真机实测，失败会自动回退 cpu。",
+                npu_ops_value,
+            )
     if npu_ops_enabled and not explicit_diarizer:
         logger.info(
             "已开启 --diarizer-npu-ops=%s 且未显式指定 --diarizer-device："
@@ -111,6 +127,19 @@ def resolve_extension_devices(
         )
         diarizer = "cpu"
     return aligner, diarizer
+
+
+def diarizer_npu_ops_state(state: "ExtensionState") -> str:
+    """说话人 NPU 开关的**实时**状态（``off`` / ``active`` / ``fallback``）。
+
+    ``ExtensionState.diarizer_npu_ops_state`` 是加载时快照；运行期上卡失败后
+    ``SpeakerDiarizer._npu_ops_state`` 会变成 ``fallback``，此处优先读对象上的
+    实时值，避免日志与 ``/health/detail`` 报错误的 ``active``。
+    """
+    live = getattr(getattr(state, "diarizer", None), "_npu_ops_state", None)
+    if live:
+        return str(live)
+    return str(getattr(state, "diarizer_npu_ops_state", "off") or "off")
 
 
 @dataclass
@@ -552,9 +581,10 @@ def load_extensions(
         str(getattr(ext_args, "vllm_primary_device", "") or vllm_primary_device())
     )
     diarizer_npu_ops = str(getattr(ext_args, "diarizer_npu_ops", "off") or "off").strip().lower()
-    if diarizer_npu_ops not in ("off", "pyanet-fp16"):
+    if diarizer_npu_ops not in ("off", "pyanet-fp16", "pyanet-fp32"):
         raise ValueError(
-            f"未知的 --diarizer-npu-ops 取值: {diarizer_npu_ops!r}；可选 off / pyanet-fp16"
+            f"未知的 --diarizer-npu-ops 取值: {diarizer_npu_ops!r}；"
+            "可选 off / pyanet-fp16 / pyanet-fp32"
         )
     aligner_device, diarizer_device = resolve_extension_devices(
         profile.name,

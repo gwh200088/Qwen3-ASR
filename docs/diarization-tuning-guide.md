@@ -1,6 +1,6 @@
 # 说话人识别（diarization）调优指南
 
-> 适用范围：`qwen3-asr-offline:cu128-align-fallback` 镜像（及之后的叠加层），segment 模式（`timestamp_granularities[]=segment`）。
+> 适用范围：`qwen3-asr-offline:cu128-app` 镜像（基于 `cu128-base`，见部署手册 §2），segment 模式（`timestamp_granularities[]=segment`）。
 > 配套文档：`docs/deployment-guide.md`（部署操作手册，§2.4 CAM++ 与 §6.3 参数表）。
 > 本文仅涉及**启动参数调整**，不含代码改动。
 
@@ -145,7 +145,7 @@ hybrid 会在说话人变化处切分（无标点处照切），但会退回「�
 
 **判定建议**：若业务更看重说话人准确而非整句完整，用 hybrid；否则保持 punctuation，并由下游按 `speakers` 字段（段内出现过的说话人去重集合，按词数降序）辅助判断，而非只看 `speaker`。
 
-> **句点规则与切分模式是两件事**（vad-punct 镜像，见部署手册 §2.7）：`--period-split-rule smart`（默认）
+> **句点规则与切分模式是两件事**（见部署手册 §2.7）：`--period-split-rule smart`（默认）
 > 只决定 ASCII `.` 是否算句末（小数 `3.14`、缩写 `Mr.`、域名不再切碎），**不改变** punctuation / hybrid 的切分维度；
 > 需要"见点就切"的旧行为用 `--period-split-rule legacy`。做 A/B 时两组要用同一个句点规则，否则段数差异会混入句点规则的影响。
 

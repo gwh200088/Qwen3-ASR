@@ -1,0 +1,37 @@
+# 应用镜像（app）：基于 base 镜像，只包含 qwen_asr 业务代码（拷贝 + 构建期校验，无网络、秒级）。
+#
+# 分层约定（见 docs/deployment-guide.md §2）：
+#   - 日常改代码：只重建本镜像（docker/Dockerfile-app）。
+#   - 依赖变化（pyproject.toml / torchcodec pin / 系统包）：先重建 base（docker/Dockerfile-base），再重建本镜像。
+#
+# 构建（仓库根目录）：
+#   docker build -f docker/Dockerfile-app -t qwen3-asr-offline:cu128-app .
+# 覆盖 base（如使用备用/历史 base 镜像）：
+#   --build-arg BASE_IMAGE=qwen3-asr-offline:cu128-base
+
+ARG BASE_IMAGE=qwen3-asr-offline:cu128-base
+FROM ${BASE_IMAGE}
+
+# 全量覆盖：先删旧代码目录（保留 dist-info 元数据与 console scripts，pip 依赖解析不受影响），
+# 再复制本地 qwen_asr/（__pycache__/*.pyc 已被 .dockerignore 排除）
+RUN rm -rf /usr/local/lib/python3.10/dist-packages/qwen_asr
+COPY qwen_asr/ /usr/local/lib/python3.10/dist-packages/qwen_asr/
+
+# 构建期校验（任一不过即构建失败）：
+# 1) 全量语法编译（防截断/损坏文件进镜像，顺带生成 __pycache__ 字节码）
+# 2) pipeline 切分逻辑离线自测（纯标准库；importlib 按路径加载绕过包 __init__ 的 torch/vllm 重依赖）
+# 3) gpu_order 设备重排自测（--asr-devices，纯标准库）
+# 4) 能力 grep：关键参数/行为代码必须在位
+RUN set -e; \
+    PKG=/usr/local/lib/python3.10/dist-packages/qwen_asr; \
+    python3 -m compileall -q "$PKG"; \
+    python3 -c "import importlib.util; spec = importlib.util.spec_from_file_location('punct_pipeline', '$PKG/service/pipeline.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.self_test()"; \
+    python3 -c "import importlib.util; spec = importlib.util.spec_from_file_location('gpu_order', '$PKG/cli/gpu_order.py'); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.self_test(); print('gpu_order self_test ok')"; \
+    grep -q 'asr-devices' "$PKG/cli/serve.py"; \
+    grep -q 'period-split-rule' "$PKG/cli/serve.py"; \
+    grep -q 'audio-chunk-boundary' "$PKG/cli/serve.py"; \
+    grep -q '_vad_boundary' "$PKG/inference/utils.py"; \
+    grep -q 'join_chunk_texts' "$PKG/inference/utils.py"; \
+    grep -q '_TAIL_PARTICLES' "$PKG/service/pipeline.py"
+
+EXPOSE 80

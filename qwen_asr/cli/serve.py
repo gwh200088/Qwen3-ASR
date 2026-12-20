@@ -37,6 +37,19 @@ import logging
 import sys
 from typing import Any, List, Optional, Tuple
 
+from qwen_asr.cli.gpu_order import (
+    apply_early_gpu_order,
+    get_order_state,
+    remap_device,
+)
+
+# --asr-devices 必须在任何 CUDA 初始化之前生效：此处位于导入 vllm/transformers 之前
+# （qwen_asr 包导入链只导入 torch 不初始化 CUDA），见 qwen_asr/cli/gpu_order.py
+try:
+    apply_early_gpu_order(sys.argv[1:])
+except ValueError as exc:
+    raise SystemExit(f"qwen-asr-serve 启动失败（--asr-devices）: {exc}")
+
 from qwen_asr.core.transformers_backend import (
     Qwen3ASRConfig,
     Qwen3ASRForConditionalGeneration,
@@ -148,6 +161,16 @@ def build_extension_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--aligner-device", default="cuda:0", help="对齐模型设备（默认跟随 vLLM 主设备）")
     parser.add_argument("--diarizer-device", default="cuda:0", help="说话人识别设备（默认跟随 vLLM 主设备）")
+    parser.add_argument(
+        "--asr-devices",
+        default="",
+        help="ASR（vLLM）占用的卡：容器原始可见设备编号，逗号分隔（如 2 或 2,3；"
+        "数量须等于 --tensor-parallel-size，默认 1；不传 = 不重排，vLLM 用 cuda:0）。"
+        "启动时会把进程内 CUDA_VISIBLE_DEVICES 重排为「ASR 卡在前、其余卡按原序」"
+        "（不依赖 Docker --gpus 列表顺序，也不触发 toolkit 的顺序一致性校验）；"
+        "此时 --aligner-device/--diarizer-device 的 cuda:N 仍按容器原始编号解释，"
+        "未传则默认跟随重排后的 vLLM 主设备（cuda:0=ASR 首卡）",
+    )
     parser.add_argument("--max-concurrent-tasks", type=int, default=2, help="segment 任务最大并发数")
     parser.add_argument("--gpu-reserve-mb", type=int, default=1024, help="每设备显存安全余量（MB）")
     parser.add_argument("--max-audio-seconds", type=float, default=3600.0, help="音频时长上限（秒）")
@@ -280,6 +303,68 @@ def extract_model_path(rest: List[str]) -> str:
         if values:
             return values[-1]
     return ""
+
+
+def apply_gpu_order_args(
+    ext_args: argparse.Namespace,
+    raw_argv: List[str],
+    rest: List[str],
+) -> argparse.Namespace:
+    """应用 ``--asr-devices`` 的重排结果：映射扩展设备参数并校验 TP 数量。
+
+    模块导入期已调用 ``apply_early_gpu_order`` 重写进程内 ``CUDA_VISIBLE_DEVICES``
+    （ASR 卡在前、其余卡按原顺序跟随）；本函数在 main() 解析扩展参数后：
+    - 校验 ASR 卡数量 == ``--tensor-parallel-size``（缺省 1），不一致直接启动失败；
+    - ``--aligner-device`` / ``--diarizer-device`` **显式传入**的 ``cuda:N`` 按容器
+      原始编号解释并映射为重排后的新编号；未传保持默认 ``cuda:0``（重排后即 ASR
+      首卡，"默认跟随 vLLM 主设备"语义不变）。
+    """
+    state = get_order_state()
+    if state is None:
+        return ext_args
+    original, ordered, asr = state
+
+    tp_values = scan_flag_values(rest, "--tensor-parallel-size") or scan_flag_values(
+        rest, "-tp"
+    )
+    tp = 1
+    if tp_values:
+        try:
+            tp = int(str(tp_values[-1]).strip())
+        except ValueError as exc:
+            raise SystemExit(
+                f"qwen-asr-serve 启动失败：--tensor-parallel-size 须为整数，"
+                f"收到 {tp_values[-1]!r}"
+            ) from exc
+    if tp != len(asr):
+        raise SystemExit(
+            f"qwen-asr-serve 启动失败：--asr-devices {','.join(asr)}（{len(asr)} 张卡）与 "
+            f"--tensor-parallel-size={tp} 不一致；ASR 占用卡数必须等于张量并行度："
+            f"单卡 ASR 不要传 --tensor-parallel-size，多卡 ASR 传 "
+            f"--tensor-parallel-size {len(asr)}"
+        )
+
+    for flag, attr in (
+        ("--aligner-device", "aligner_device"),
+        ("--diarizer-device", "diarizer_device"),
+    ):
+        if scan_flag_values(raw_argv, flag):
+            try:
+                setattr(ext_args, attr, remap_device(getattr(ext_args, attr), original, ordered))
+            except ValueError as exc:
+                raise SystemExit(f"qwen-asr-serve 启动失败（{flag}）: {exc}") from exc
+
+    logger.warning(
+        "GPU 重排（--asr-devices %s）：容器原始可见 [%s] → 进程内 "
+        "CUDA_VISIBLE_DEVICES=%s；vLLM ASR 占用 cuda:0%s；aligner=%s diarizer=%s",
+        ",".join(asr),
+        ",".join(original),
+        ",".join(ordered),
+        (f"..cuda:{len(asr) - 1}" if len(asr) > 1 else ""),
+        ext_args.aligner_device,
+        ext_args.diarizer_device,
+    )
+    return ext_args
 
 
 def maybe_inject_gpu_memory_utilization(rest: List[str], ext_args: argparse.Namespace) -> List[str]:
@@ -500,7 +585,15 @@ def _reject_multi_api_server(rest: List[str]) -> None:
 def main(argv: Optional[List[str]] = None) -> None:
     """组装式入口：剥离扩展参数 → 注入 gmu → 安装钩子 → 转发 ``vllm serve``。"""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # 模块导入期通常已按 sys.argv 完成重排；直接调用 main(argv) 时在此补做（仅一次）
+    if get_order_state() is None:
+        try:
+            apply_early_gpu_order(raw_argv)
+        except ValueError as exc:
+            raise SystemExit(f"qwen-asr-serve 启动失败（--asr-devices）: {exc}") from exc
     ext_args, rest = split_extension_args(raw_argv)
+    # 注：--asr-devices 的 CUDA_VISIBLE_DEVICES 重排已在模块导入期完成（须早于 CUDA 初始化）
+    ext_args = apply_gpu_order_args(ext_args, raw_argv, rest)
     served_model_names = extract_served_model_names(rest)
     model_path = extract_model_path(rest)
     rest = maybe_inject_gpu_memory_utilization(rest, ext_args)

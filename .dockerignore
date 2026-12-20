@@ -29,6 +29,7 @@ venv/
 .trae/
 .claude/
 .spec-workflow/
+.codebuddy/
 
 # Docker 自身
 docker/Dockerfile-*

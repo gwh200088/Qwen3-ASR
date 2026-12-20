@@ -1,0 +1,86 @@
+# 基础镜像（base）：只包含运行时依赖（apt + Python 包 + CUDA 编译器），不含 qwen_asr 业务代码。
+#
+# 分层约定（见 docs/deployment-guide.md §2）：
+#   - base：依赖层。仅在 pyproject.toml / torchcodec pin / 系统包变化时重建（较慢、需网络或离线 wheel）。
+#   - app（docker/Dockerfile-app）：代码层。日常改代码只重建 app（秒级、纯 COPY + 校验、无网络）。
+#
+# 构建（仓库根目录）：
+#   docker build -f docker/Dockerfile-base -t qwen3-asr-offline:cu128-base .
+# 离线构建：先按 docs/intranet-incremental-build.md 准备完整 docker/wheels/*.whl；
+#   目录内存在 *.whl 时自动 --no-index 离线安装，否则走 PyPI 在线安装。
+
+ARG CUDA_VERSION=12.8.0
+# 用 -base 而非 -devel：省去约 9GB 不需要的 CUDA 开发工具链，下面按需补装 nvcc/头文件
+ARG from=nvidia/cuda:${CUDA_VERSION}-base-ubuntu22.04
+FROM ${from} AS base
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+# 1) apt 系统依赖：python3.10 + pip/dev、build-essential（pip 回退 sdist 时需编译器）、
+#    FFmpeg 与 libsndfile（音频解码）。Acquire::Retries 容忍 archive.ubuntu.com 偶发 500/502
+RUN apt-get update -y -o Acquire::Retries=5 \
+ && apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
+      python3 \
+      python3-pip \
+      python3-dev \
+      build-essential \
+      libsndfile1 \
+      ffmpeg \
+      ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# 2) CUDA：-base 基座不含 nvcc 与 CUDA 头文件，而运行期 flashinfer 的 JIT 编译
+#    （vLLM 采样/attention 的兜底路径）需要它们；只装编译器 + cudart 头文件（约 0.5GB）
+RUN apt-get update -y -o Acquire::Retries=5 \
+ && apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
+      cuda-compiler-12-8 \
+      cuda-cudart-dev-12-8 \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN ln -s /usr/bin/python3 /usr/bin/python
+
+WORKDIR /data/shared/Qwen3-ASR
+
+ENV MAX_JOBS=32
+ENV NVCC_THREADS=2
+# PyPI 国内网络偶发 SSL EOF / 连接中断（实测会让 pip 反复回退版本并最终落到 sdist），
+# 放宽重试与超时，配合 build-essential 的 sdist 兜底编译提高构建成功率
+ENV PIP_RETRIES=10
+ENV PIP_TIMEOUT=60
+
+# 3) 离线 wheel 目录（可选）：存在 *.whl 则全部安装动作走 --no-index；
+#    完整离线构建需包含 pip/setuptools/wheel + 全部 Python 依赖 wheel
+#    （准备命令见 docs/intranet-incremental-build.md §4.2）
+COPY docker/wheels/ /tmp/wheels/
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -e; \
+    if ls /tmp/wheels/*.whl >/dev/null 2>&1; then \
+        echo "[deps] offline wheels: $(ls /tmp/wheels/*.whl | xargs -n1 basename | tr '\n' ' ')"; \
+        pip3 install -U --no-index --find-links=/tmp/wheels pip setuptools wheel; \
+    else \
+        echo "[deps] online install from PyPI"; \
+        pip3 install -U pip setuptools wheel; \
+    fi
+
+# 4) Python 依赖直接由 pyproject 解析（版本单一来源，避免在 Dockerfile 里重复维护依赖表）：
+#    在临时目录放 pyproject.toml + README.md + 空包壳 qwen_asr/__init__.py，安装
+#    ".[vllm,diarization,vad]" —— 只装全部依赖 + dist-info 元数据 + console scripts
+#    （qwen-asr-serve 等），不包含业务代码（qwen_asr/ 由 app 镜像全量复制覆盖）。
+#    torchcodec 不在 pyproject extras 中，按 torch 2.9 的官方配对固定 0.9.*：
+#    0.13+ 要求 torch>=2.11，在 torch 2.9.1 下 import 会报
+#    `undefined symbol: torch_from_blob`（详见 docs/deployment-guide.md §11 #6）。
+COPY pyproject.toml README.md /tmp/qwen-asr-deps/
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -e; \
+    mkdir -p /tmp/qwen-asr-deps/qwen_asr && touch /tmp/qwen-asr-deps/qwen_asr/__init__.py; \
+    if ls /tmp/wheels/*.whl >/dev/null 2>&1; then \
+        OPT="--no-index --find-links=/tmp/wheels"; \
+    else \
+        OPT=""; \
+    fi; \
+    pip3 install --no-build-isolation $OPT "/tmp/qwen-asr-deps[vllm,diarization,vad]" \
+    && pip3 install $OPT "torchcodec==0.9.*"; \
+    rm -rf /tmp/wheels /tmp/qwen-asr-deps
+
+# 4) base 构建期冒烟：任一运行时依赖缺失/ABI 不匹配即构建失败（不等到目标机首个请求才暴露）
+RUN python3 -c "import torch, torchcodec, silero_vad, vllm, transformers; silero_vad.load_silero_vad(); print('base deps ok:', torch.__version__, '| torchcodec', torchcodec.__version__, '| vllm', vllm.__version__)"

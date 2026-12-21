@@ -563,6 +563,8 @@ docker run -d --name qwen3-asr --restart unless-stopped \
   进程内 `CUDA_VISIBLE_DEVICES=2,3,0,1`：vLLM=`cuda:0`/`cuda:1`(物理2/3)，aligner=`cuda:2`(物理0)，diarizer=`cuda:3`(物理1)
 - `--asr-devices` 的卡数必须等于 `--tensor-parallel-size`（缺省 1），不一致启动即报错；扩展设备编号越界或不在容器可见列表中也启动即报错；不传则完全不重排（旧行为）。
 - `--gpus` 需包含全部要用的卡（`--asr-devices` 不能凭空引入容器外设备）；启动日志可见 WARNING `GPU 重排（--asr-devices …）：容器原始可见 […] → 进程内 CUDA_VISIBLE_DEVICES=…`，验证：`docker exec qwen3-asr sh -c 'echo $CUDA_VISIBLE_DEVICES'`。
+- **可见卡列表探测顺序**（部分环境只设置 `NVIDIA_VISIBLE_DEVICES`，不注入 `CUDA_VISIBLE_DEVICES`，如旧 nvidia runtime / 某些 compose GPU 预留写法）：① 容器 `CUDA_VISIBLE_DEVICES` → ② `NVIDIA_VISIBLE_DEVICES`（数字列表，宿主机物理号）→ ③ `nvidia-smi --query-gpu=index` 枚举（`all` 或均未设）；回退到 ②/③ 时进程内同时设置 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 固定物理卡号映射。三者都取不到时启动报错，可在 compose `environment` 显式加 `CUDA_VISIBLE_DEVICES`（须与 `NVIDIA_VISIBLE_DEVICES` 同序/同集合，否则被 toolkit 拒绝）。
+- **编号一律是容器内编号**：若只给容器挂载部分卡（如 `device_ids: ["2","3"]` / `NVIDIA_VISIBLE_DEVICES=2,3`），宿主机物理卡 2、3 在容器内会被**重新编号**为 `cuda:0`、`cuda:1`；`--asr-devices`、`--aligner-device`、`--diarizer-device` 以及手动设置的 `CUDA_VISIBLE_DEVICES` 都要写容器内编号（`0`/`1`），不要写宿主机物理号 `2`/`3`（否则 `CUDA_VISIBLE_DEVICES=2,3` 在容器内越界，`--asr-devices` 会因设备不在列表中报错）。
 
 ### 6.7 关闭扩展功能（纯 vLLM 模式）
 

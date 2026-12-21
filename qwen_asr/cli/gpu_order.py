@@ -16,12 +16,14 @@ Docker ``--gpus '"device=2,0,1"'`` 的设备列表会被 nvidia-container-runtim
 """
 
 import os
+import subprocess
 from typing import List, Optional, Sequence, Tuple
 
 __all__ = [
     "parse_asr_devices",
     "compute_order",
     "remap_device",
+    "detect_visible_devices",
     "apply_early_gpu_order",
     "get_order_state",
     "reset_order_state",
@@ -133,29 +135,88 @@ def remap_device(
     return f"cuda:{order.index(target)}"
 
 
+def _split_ids(raw: str) -> List[str]:
+    """逗号分隔的设备串拆成去空白 token 列表。"""
+    return [
+        _clean_id(x)
+        for x in str(raw or "").split(",")
+        if str(x).strip()
+    ]
+
+
+def _list_gpu_indices_via_nvidia_smi() -> List[str]:
+    """用 ``nvidia-smi --query-gpu=index`` 枚举容器内可见 GPU 的编号。
+
+    在**子进程**中调用，不会初始化本进程的 CUDA；nvidia-smi 缺失/执行失败
+    或输出为空时返回空列表。
+    """
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return []
+    if proc.returncode != 0:
+        return []
+    return [_clean_id(line) for line in proc.stdout.splitlines() if line.strip()]
+
+
+def detect_visible_devices() -> List[str]:
+    """探测容器内可见 GPU 的原始编号列表（按容器内原始 / nvidia-smi 顺序）。
+
+    优先级：
+    1. ``CUDA_VISIBLE_DEVICES`` 非空（较新 nvidia-container-toolkit 会注入）；
+    2. ``NVIDIA_VISIBLE_DEVICES`` 为数字列表（旧 nvidia runtime / 部分
+       docker-compose 写法下只设置它、不注入 ``CUDA_VISIBLE_DEVICES``，
+       如 ``0,1,2,3``）；
+    3. ``nvidia-smi --query-gpu=index`` 枚举（``all`` 或两者都未设置时）。
+
+    探测不到返回空列表（调用方报错）。
+    """
+    raw_cuda = str(os.environ.get("CUDA_VISIBLE_DEVICES", "") or "").strip()
+    if raw_cuda:
+        return _split_ids(raw_cuda)
+    raw_nv = str(os.environ.get("NVIDIA_VISIBLE_DEVICES", "") or "").strip()
+    if raw_nv and raw_nv.lower() not in ("all", "void", "none"):
+        tokens = _split_ids(raw_nv)
+        if tokens and all(t.isdigit() for t in tokens):
+            # NVIDIA_VISIBLE_DEVICES 是宿主机物理编号；容器内 CUDA 会对可见卡
+            # 重新编号为 0..N-1（只挂 2,3 时容器内是 cuda:0 / cuda:1）
+            return [str(i) for i in range(len(tokens))]
+    return _list_gpu_indices_via_nvidia_smi()
+
+
 def apply_early_gpu_order(
     argv: Sequence[str],
 ) -> Optional[Tuple[List[str], List[str], List[str]]]:
     """解析 ``--asr-devices`` 并重写进程内 ``CUDA_VISIBLE_DEVICES``（幂等）。
 
     未传 ``--asr-devices`` 时不做任何事返回 None。必须在使用 CUDA 之前调用
-    （本函数不导入 torch/vllm，仅读写 ``os.environ``）。
+    （本函数不导入 torch/vllm，仅读写 ``os.environ`` / 起 nvidia-smi 子进程）。
+
+    容器内没有 ``CUDA_VISIBLE_DEVICES``（旧 runtime 只设
+    ``NVIDIA_VISIBLE_DEVICES``，或 compose GPU 预留只挂卡不注入该变量）时，
+    通过 :func:`detect_visible_devices` 取原始可见卡列表后再重排；此时顺带
+    以 ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` 固定物理卡号映射（与 nvidia-smi 一致）。
     """
     global _ORDER_STATE
     asr = parse_asr_devices(argv)
     if asr is None:
         return None
-    original = [
-        _clean_id(x)
-        for x in str(os.environ.get("CUDA_VISIBLE_DEVICES", "") or "").split(",")
-        if str(x).strip()
-    ]
+    raw_cuda = str(os.environ.get("CUDA_VISIBLE_DEVICES", "") or "").strip()
+    original = detect_visible_devices()
     if not original:
         raise ValueError(
-            "--asr-devices 需要容器内可见多张卡，但未检测到 CUDA_VISIBLE_DEVICES；"
+            "--asr-devices 需要容器内可见 GPU 列表：未检测到 CUDA_VISIBLE_DEVICES / "
+            "NVIDIA_VISIBLE_DEVICES（数字列表），且 nvidia-smi 无法枚举；"
             "请用 --gpus '\"device=0,1,2\"'（或 -e CUDA_VISIBLE_DEVICES=0,1,2）启动容器"
         )
     ordered = compute_order(original, asr)
+    if not raw_cuda:
+        os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(ordered)
     _ORDER_STATE = (original, ordered, asr)
     return _ORDER_STATE
@@ -174,7 +235,10 @@ def reset_order_state() -> None:
 
 def self_test() -> None:
     """内置断言自测（纯标准库，无 GPU 环境可跑）。"""
-    saved = os.environ.get("CUDA_VISIBLE_DEVICES")
+    saved_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
+    saved_nv = os.environ.get("NVIDIA_VISIBLE_DEVICES")
+    saved_order = os.environ.get("CUDA_DEVICE_ORDER")
+    probe = globals()["_list_gpu_indices_via_nvidia_smi"]
     reset_order_state()
     try:
         # 解析
@@ -217,6 +281,21 @@ def self_test() -> None:
         else:
             raise AssertionError("越界设备应抛 ValueError")
 
+        # 探测：CUDA_VISIBLE_DEVICES 优先
+        os.environ["CUDA_VISIBLE_DEVICES"] = "0,1,2"
+        os.environ["NVIDIA_VISIBLE_DEVICES"] = "3,2"
+        assert detect_visible_devices() == ["0", "1", "2"]
+        # 否则回退 NVIDIA_VISIBLE_DEVICES 数字列表（旧 runtime 不注入 CUDA_VISIBLE_DEVICES）：
+        # 宿主机物理号（如 2,3）在容器内重新编号为 0..N-1
+        del os.environ["CUDA_VISIBLE_DEVICES"]
+        assert detect_visible_devices() == ["0", "1"]
+        os.environ["NVIDIA_VISIBLE_DEVICES"] = "2,3"
+        assert detect_visible_devices() == ["0", "1"]
+        # 否则回退 nvidia-smi 枚举（测试注入假实现，避免依赖宿主 GPU）
+        os.environ["NVIDIA_VISIBLE_DEVICES"] = "all"
+        globals()["_list_gpu_indices_via_nvidia_smi"] = lambda: ["0", "1"]
+        assert detect_visible_devices() == ["0", "1"]
+
         # early apply：重写进程内 CUDA_VISIBLE_DEVICES
         os.environ["CUDA_VISIBLE_DEVICES"] = "0,1,2"
         state = apply_early_gpu_order(["--asr-devices", "2"])
@@ -225,9 +304,20 @@ def self_test() -> None:
         assert get_order_state() == state
         # 未传 --asr-devices：不改环境、状态仍为上次（真实启动不会重复调用）
         assert apply_early_gpu_order([]) is None
-        # 未设置 CUDA_VISIBLE_DEVICES 时报清晰错误
+        # 旧 runtime 场景：无 CUDA_VISIBLE_DEVICES，仅 NVIDIA_VISIBLE_DEVICES 数字列表
         reset_order_state()
-        del os.environ["CUDA_VISIBLE_DEVICES"]
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        os.environ.pop("CUDA_DEVICE_ORDER", None)
+        os.environ["NVIDIA_VISIBLE_DEVICES"] = "0,1,2"
+        state = apply_early_gpu_order(["--asr-devices", "1"])
+        assert state == (["0", "1", "2"], ["1", "0", "2"], ["1"])
+        assert os.environ["CUDA_VISIBLE_DEVICES"] == "1,0,2"
+        assert os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID"
+        # 两者都无且 nvidia-smi 探测不到时报清晰错误
+        reset_order_state()
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        os.environ.pop("NVIDIA_VISIBLE_DEVICES", None)
+        globals()["_list_gpu_indices_via_nvidia_smi"] = lambda: []
         try:
             apply_early_gpu_order(["--asr-devices", "0"])
         except ValueError as exc:
@@ -235,11 +325,17 @@ def self_test() -> None:
         else:
             raise AssertionError("无可见卡列表应抛 ValueError")
     finally:
+        globals()["_list_gpu_indices_via_nvidia_smi"] = probe
         reset_order_state()
-        if saved is None:
-            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        else:
-            os.environ["CUDA_VISIBLE_DEVICES"] = saved
+        for key, val in (
+            ("CUDA_VISIBLE_DEVICES", saved_cuda),
+            ("NVIDIA_VISIBLE_DEVICES", saved_nv),
+            ("CUDA_DEVICE_ORDER", saved_order),
+        ):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
 
 
 if __name__ == "__main__":

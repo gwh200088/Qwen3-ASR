@@ -1,0 +1,70 @@
+# Qwen3-ASR 服务 Docker Compose 启动文件 —— Docker >= 19.03（支持 GPU 设备预留）
+#
+# 用法：
+#   docker compose -f docker-compose.gpu-ge1903.yml up -d
+#   （旧版 docker-compose v1 需加 --compatibility 才会应用 deploy.* 段：
+#     docker-compose --compatibility -f docker-compose.gpu-ge1903.yml up -d）
+#
+# 相关 .env 变量（放同目录自动读取；未设置则用默认值）：
+#   ASR_IMAGE                   默认 qwen3-asr-offline:cu128-app（新 app 镜像，支持 --asr-devices）
+#   ASR_HOST_PORT               宿主机映射端口，默认 8000（容器内固定 80）
+#   ASR_MODELS_DIR              模型目录，默认 /data/models（只读挂载到 /models）
+#   ASR_MODEL_NAME              served-model-name，默认 qwen3-asr
+#   ASR_TENSOR_PARALLEL_SIZE    ASR 张量并行度，默认 1
+#   ASR_GPU_MEMORY_UTILIZATION  vLLM 显存占比：A10 单卡 0.70；T4 16GB 建议 0.55
+#   ASR_MAX_MODEL_LEN           序列上限，默认 16384（必须 >= 单块 prompt ~4500 + max_tokens 4096）
+#   ASR_SERVE_EXTRA_ARGS        追加给 qwen-asr-serve 的额外参数，如：
+#                               --asr-devices 1 --aligner-device cuda:0 --diarizer-device cuda:0
+#   ASR_API_KEY                 接口鉴权密钥（可选，留空=匿名）
+version: "3.8"
+
+services:
+  qwen-asr:
+    image: ${ASR_IMAGE:-qwen3-asr-offline:cu128-app}
+    restart: unless-stopped
+    shm_size: 8g
+    ports:
+      - "${ASR_HOST_PORT:-8000}:80"
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      VLLM_NO_USAGE_STATS: "1"
+      DO_NOT_TRACK: "1"
+      OMP_NUM_THREADS: "${OMP_NUM_THREADS:-8}"
+      # 让 cuda:N 编号与 nvidia-smi（PCI 总线顺序）一致，避免多卡编号错位
+      CUDA_DEVICE_ORDER: "PCI_BUS_ID"
+      ASR_API_KEY: "${ASR_API_KEY:-}"
+    volumes:
+      - ${ASR_MODELS_DIR:-/data/models}:/models:ro
+    command: >
+      qwen-asr-serve /models/Qwen3-ASR-1.7B
+      --served-model-name ${ASR_MODEL_NAME:-qwen3-asr}
+      --host 0.0.0.0 --port 80
+      --tensor-parallel-size ${ASR_TENSOR_PARALLEL_SIZE:-1}
+      --dtype float16
+      --forced-aligner /models/Qwen3-ForcedAligner-0.6B
+      --diarizer /models/pyannote-speaker-diarization-community-1
+      --gpu-memory-utilization ${ASR_GPU_MEMORY_UTILIZATION:-0.70}
+      --max-num-batched-tokens 8192
+      --max-model-len ${ASR_MAX_MODEL_LEN:-16384}
+      ${ASR_SERVE_EXTRA_ARGS:-}
+    # Docker >= 19.03 的 --gpus 等价写法：申请 4 张可见卡（容器内原始编号 cuda:0..3）
+    # 只挂部分卡时修改 device_ids；也可删掉 device_ids 改为 count: all
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1", "2", "3"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:80/health/detail', timeout=5).read()"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "5"

@@ -33,8 +33,11 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import logging
 import math
 from typing import Any, AsyncIterator, Deque, Dict, Optional
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "GpuScheduler",
@@ -197,6 +200,9 @@ class GpuScheduler:
         self._running: int = 0
         # 惰性创建：允许在无事件循环时构造调度器并同步单测 _try_admit
         self._cond: Optional[asyncio.Condition] = None
+        # 等待队列的后台重试任务：空闲显存因外部进程释放而恢复时，周期重新准入，
+        # 避免“入队时显存不足 -> 后来显存恢复 -> 无新请求/释放事件 -> 永久排队”
+        self._retry_task: Optional[asyncio.Task] = None
 
     # -- 内部工具 -----------------------------------------------------------
 
@@ -229,6 +235,24 @@ class GpuScheduler:
             if ticket.future is not None and not ticket.future.done():
                 ticket.future.set_result(None)
 
+    def _ensure_retry_loop(self) -> None:
+        """确保只有一个后台重试任务在运行（须在运行中的事件循环内调用）。"""
+        if self._retry_task is not None and not self._retry_task.done():
+            return
+        self._retry_task = asyncio.create_task(self._retry_loop())
+
+    async def _retry_loop(self) -> None:
+        """每秒重试一次队首准入，直到队列与运行任务都清空。"""
+        try:
+            while True:
+                await asyncio.sleep(1.0)
+                async with self._get_cond():
+                    if not self._queue and self._running == 0:
+                        return
+                    self._try_admit()
+        finally:
+            self._retry_task = None
+
     # -- 核心接口 -----------------------------------------------------------
 
     @contextlib.asynccontextmanager
@@ -259,6 +283,25 @@ class GpuScheduler:
             self._try_admit()  # 入队后立即尝试放行
         if ticket.admitted:
             return ticket
+        self._ensure_retry_loop()
+        # 立即未放行：打印一次排队原因（设备空闲 / 需求 / 安全余量），避免静默挂起
+        try:
+            free_snapshot = {
+                dev: (None if device_index(dev) is None else get_device_free_mb(dev))
+                for dev in need
+            }
+            logger.warning(
+                "任务进入显存准入队列（等待放行）：need=%s MB，free=%s MB，"
+                "gpu_reserve_mb=%s MB，running=%d/%d，queued=%d",
+                need,
+                free_snapshot,
+                self._gpu_reserve_mb,
+                self._running,
+                self._max_concurrent_tasks,
+                len(self._queue),
+            )
+        except Exception:
+            pass
         try:
             await ticket.future
         except asyncio.CancelledError:

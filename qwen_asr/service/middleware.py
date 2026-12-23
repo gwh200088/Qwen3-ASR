@@ -985,5 +985,8 @@ class TranscriptionsMiddleware:
             segment_split_mode=str(ext.segment_split_mode or "punctuation"),
             period_split_rule=str(getattr(ext, "period_split_rule", "smart") or "smart"),
             coarse_char_spans=coarse_char_spans,
+            # 当前 API 响应隐藏 segments[].speakers（保留 speaker 与 speakerSummary）；
+            # 内部投票/摘要逻辑不变，需要恢复时改回 True
+            include_segment_speakers=False,
         )
         await _send_json(send, 200, response)

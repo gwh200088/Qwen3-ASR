@@ -956,6 +956,7 @@ def build_segment_response(
     segment_split_mode: str = "punctuation",
     coarse_char_spans: Optional[List[Tuple[int, int]]] = None,
     period_split_rule: str = "smart",
+    include_segment_speakers: bool = True,
 ) -> dict:
     """构建 segment 模式响应 dict（纯函数，无副作用）。
 
@@ -994,6 +995,10 @@ def build_segment_response(
         无关，标点连同其后空白归入前段）；False 时只按粗段字符区间切分，
         退化为纯间隙/段长（word 模式含说话人变化）行为，``segment_split_mode``
         被忽略（由 serve 启动校验输出组合告警）。
+    :param include_segment_speakers: 是否在 ``segments[]`` 每段输出 ``speakers``
+        字段（段内出现过的说话人去重列表，默认 True 以保持库内/自测兼容；
+        服务端 API 响应当前传 False 隐藏该字段，仅保留 ``speaker`` 与
+        ``speakerSummary``；计算逻辑与 ``speakerSummary`` 不受影响）。
     :param coarse_char_spans: 每个粗段在 ``full_text`` 中的精确字符区间
         ``[(char_start, char_end), ...]``，与 ``coarse_chunks`` 一一对应。
         **已由优化项升级为主路径依赖**——Layer 1 据此在字符域精确切割粗段
@@ -1190,6 +1195,11 @@ def build_segment_response(
     order = sorted(range(len(segments)), key=lambda i: segments[i]["start"])
     segments = [segments[i] for i in order]
     dominant_records = [dominant_records[i] for i in order]
+
+    # 按需隐藏每段 speakers 字段（仅影响输出结构，内部聚合/摘要已完成计算）
+    if not include_segment_speakers:
+        for _seg in segments:
+            _seg.pop("speakers", None)
 
     # speakerSummary：覆盖 diarization 识别的全部说话人（从未 dominant 者为零值项）
     all_speakers = sorted({turn.speaker for turn in turns})
@@ -2325,5 +2335,28 @@ def self_test() -> None:
         period_split_rule="legacy",
     )
     assert [s["text"] for s in resp["segments"]] == ["罚款3.", "14万元。"]
+
+    # ---- 23. include_segment_speakers=False：隐藏段级 speakers，保留 speaker/摘要 ----
+    resp_hidden = build_segment_response(
+        align_items=[ali("你好", 0.0, 1.0), ali("世界", 1.0, 2.0)],
+        diarization=[("SPEAKER_00", 0.0, 1.0), ("SPEAKER_01", 1.0, 2.0)],
+        full_text="你好。世界。",
+        language_name="Chinese",
+        duration=2.0,
+        include_segment_speakers=False,
+    )
+    assert all("speakers" not in seg for seg in resp_hidden["segments"])
+    assert [seg["speaker"] for seg in resp_hidden["segments"]] == ["SPEAKER_00", "SPEAKER_01"]
+    assert resp_hidden["speakerSummary"]["speakerCount"] == 2
+    assert [sp["id"] for sp in resp_hidden["speakerSummary"]["speakers"]] == ["SPEAKER_00", "SPEAKER_01"]
+    # 默认 True：库内/既有断言保持原样（呼应其余 speakers 断言）
+    resp_visible = build_segment_response(
+        align_items=[ali("你好", 0.0, 1.0)],
+        diarization=[("SPEAKER_00", 0.0, 1.0)],
+        full_text="你好",
+        language_name="Chinese",
+        duration=1.0,
+    )
+    assert resp_visible["segments"][0]["speakers"] == ["SPEAKER_00"]
 
     print("pipeline self_test ok")

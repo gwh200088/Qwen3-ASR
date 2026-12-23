@@ -838,8 +838,7 @@ Authorization: Bearer <ASR_API_KEY>   # 仅当服务端设置了 ASR_API_KEY 时
       "start": 0.0,
       "end": 2.5,
       "text": "分段文本",
-      "speaker": "SPEAKER_00",
-      "speakers": ["SPEAKER_00"]
+      "speaker": "SPEAKER_00"
     }
   ],
   "speakerSummary": {
@@ -859,7 +858,7 @@ Authorization: Bearer <ASR_API_KEY>   # 仅当服务端设置了 ASR_API_KEY 时
 | `processTime` | 服务端处理耗时（秒） |
 | `segments[].start/end` | 段级时间戳（秒，强制对齐产出，按 start 升序） |
 | `segments[].speaker` | 该段**主导说话人**；口径随归属模式不同（见下表），无法判定时为 `null` |
-| `segments[].speakers` | 该段出现过的说话人列表；口径随归属模式不同（见下表），结构均为字符串数组 |
+| ~~`segments[].speakers`~~ | 该段出现过的说话人列表；**当前 API 响应已隐藏该字段**（内部投票/摘要计算不变，保留 `speaker` 与 `speakerSummary`；恢复见 `middleware.py` 的 `include_segment_speakers`） |
 | `speakerSummary.speakerCount` | 识别出的说话人总数 |
 | `speakerSummary.speakers[].totalDuration` | 该说话人累计发言时长（秒）；`speaker=null` 的段时长不归属任何人，ΣtotalDuration 可能 < duration |
 | `speakerSummary.speakers[].segmentCount` | 该说话人的主导段数 |
